@@ -18,43 +18,17 @@ import {
   Users,
   Award,
   ChevronDown,
-  MapPin,
-  CalendarDays
+  CalendarClock
 } from 'lucide-react';
 import { EnseignantProfileDrawer } from '../components/enseignant/EnseignantProfileDrawer';
 import { ConfirmModal } from '../components/ui/ConfirmModal';
 import { Tooltip } from '../components/ui/Tooltip';
 import { useConfirmDelete } from '../hooks/useConfirm';
-import { COLLEGE_GEO } from '../domain/college';
+import { appliquerFiltre, filtreActif, FILTRE_VIDE, type FiltreEnseignants } from '../domain/enseignantFiltre';
+import { EnseignantFiltreEditor } from '../components/enseignant/EnseignantFiltreEditor';
+import { ImportEdtModal } from '../components/import/ImportEdtModal';
 import type { Enseignant } from '../domain/models';
 import './EnseignantsPage.css';
-
-// ============================================================
-// HELPERS
-// ============================================================
-
-function calculateDistanceKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
-  const R = 6371;
-  const toRad = (deg: number) => deg * Math.PI / 180;
-  const dLat = toRad(lat2 - lat1);
-  const dLon = toRad(lon2 - lon1);
-  const a = Math.sin(dLat / 2) ** 2 +
-            Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) *
-            Math.sin(dLon / 2) ** 2;
-  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-}
-
-function extractNiveaux(classes: string[]): string[] {
-  const niveaux = new Set<string>();
-  for (const c of classes) {
-    const match = c.match(/^(3|4|5|6)/);
-    if (match) niveaux.add(match[1] + 'e');
-  }
-  return Array.from(niveaux);
-}
-
-const NIVEAUX = ['6e', '5e', '4e', '3e'];
-const JOURS = ['Lundi', 'Mardi', 'Mercredi', 'Jeudi', 'Vendredi'];
 
 // ============================================================
 // CONTEXT MENU COMPONENT
@@ -245,12 +219,8 @@ function EnseignantCard({ enseignant, onClick, onEdit, onDelete, onDuplicate }: 
 export const EnseignantsPage: React.FC = () => {
   // State
   const [searchQuery, setSearchQuery] = useState('');
-  const [filterMatieres, setFilterMatieres] = useState<string[]>([]);
-  const [filterNiveaux, setFilterNiveaux] = useState<string[]>([]);
-  const [filterPP, setFilterPP] = useState(false);
-  const [filterDistanceMax, setFilterDistanceMax] = useState(100); // km, 100 = pas de filtre
-  const [filterDistanceActive, setFilterDistanceActive] = useState(false);
-  const [filterDemiJournees, setFilterDemiJournees] = useState<string[]>([]);
+  const [filtre, setFiltre] = useState<FiltreEnseignants>(FILTRE_VIDE);
+  const [showEdtImport, setShowEdtImport] = useState(false);
   const [showFilters, setShowFilters] = useState(false);
   const [selectedEnseignantId, setSelectedEnseignantId] = useState<string | null>(null);
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
@@ -276,24 +246,6 @@ export const EnseignantsPage: React.FC = () => {
     if (enseignants.length === 0) loadEnseignants();
   }, [enseignants.length, loadEnseignants]);
 
-  // Get distinct matieres for filter
-  const distinctMatieres = useMemo(() => {
-    const matieres = new Set(enseignants.map(e => e.matierePrincipale).filter(Boolean));
-    return Array.from(matieres).sort();
-  }, [enseignants]);
-
-  // Compute max distance across all enseignants
-  const maxDistanceEnseignants = useMemo(() => {
-    let max = 0;
-    for (const e of enseignants) {
-      if (e.lat && e.lon) {
-        const d = calculateDistanceKm(COLLEGE_GEO.lat, COLLEGE_GEO.lon, e.lat, e.lon);
-        if (d > max) max = d;
-      }
-    }
-    return Math.ceil(max) || 50;
-  }, [enseignants]);
-
   // Filter and search
   const filteredEnseignants = useMemo(() => {
     let data = [...enseignants];
@@ -309,44 +261,11 @@ export const EnseignantsPage: React.FC = () => {
       );
     }
 
-    // Filter by matieres (multi)
-    if (filterMatieres.length > 0) {
-      data = data.filter(e => filterMatieres.includes(e.matierePrincipale));
-    }
-
-    // Filter by niveaux (multi)
-    if (filterNiveaux.length > 0) {
-      data = data.filter(e => {
-        const ensNiveaux = extractNiveaux(e.classesEnCharge || []);
-        return filterNiveaux.some(n => ensNiveaux.includes(n));
-      });
-    }
-
-    // Filter PP only
-    if (filterPP) {
-      data = data.filter(e => e.estProfPrincipal);
-    }
-
-    // Filter by distance
-    if (filterDistanceActive) {
-      data = data.filter(e => {
-        if (!e.lat || !e.lon) return false;
-        const d = calculateDistanceKm(COLLEGE_GEO.lat, COLLEGE_GEO.lon, e.lat, e.lon);
-        return d <= filterDistanceMax;
-      });
-    }
-
-    // Filter by demi-journées (enseignants disponibles sur ces créneaux = pas d'indispo)
-    if (filterDemiJournees.length > 0) {
-      data = data.filter(e => {
-        const indispos = e.indisponibilites || [];
-        return filterDemiJournees.every(dj => !indispos.includes(dj));
-      });
-    }
+    data = appliquerFiltre(data, filtre);
 
     // Sort by nom
     return data.sort((a, b) => a.nom.localeCompare(b.nom, 'fr'));
-  }, [enseignants, searchQuery, filterMatieres, filterNiveaux, filterPP, filterDistanceActive, filterDistanceMax, filterDemiJournees]);
+  }, [enseignants, searchQuery, filtre]);
 
   // Get selected enseignant
   const selectedEnseignant = useMemo(() => 
@@ -388,28 +307,8 @@ export const EnseignantsPage: React.FC = () => {
     setIsDrawerOpen(false);
   }, []);
 
-  const toggleMatiere = (m: string) => {
-    setFilterMatieres(prev => prev.includes(m) ? prev.filter(x => x !== m) : [...prev, m]);
-  };
-
-  const toggleNiveau = (n: string) => {
-    setFilterNiveaux(prev => prev.includes(n) ? prev.filter(x => x !== n) : [...prev, n]);
-  };
-
-  const toggleDemiJournee = (dj: string) => {
-    setFilterDemiJournees(prev => prev.includes(dj) ? prev.filter(x => x !== dj) : [...prev, dj]);
-  };
-
-  const clearFilters = () => {
-    setFilterMatieres([]);
-    setFilterNiveaux([]);
-    setFilterPP(false);
-    setFilterDistanceActive(false);
-    setFilterDistanceMax(100);
-    setFilterDemiJournees([]);
-  };
-
-  const hasActiveFilters = filterMatieres.length > 0 || filterNiveaux.length > 0 || filterPP || filterDistanceActive || filterDemiJournees.length > 0;
+  const clearFilters = () => setFiltre(FILTRE_VIDE);
+  const hasActiveFilters = filtreActif(filtre);
 
   return (
     <div className="enseignants-page-v2">
@@ -419,10 +318,17 @@ export const EnseignantsPage: React.FC = () => {
           <h1>Enseignants</h1>
           <span className="count-badge">{enseignants.length}</span>
         </div>
-        <button className="btn-add" onClick={() => openModal('editEnseignant')}>
-          <Plus size={18} />
-          Ajouter un enseignant
-        </button>
+        <div className="header-actions">
+          <button className="btn-secondary-v2" onClick={() => setShowEdtImport(true)} disabled={enseignants.length === 0}
+            title={enseignants.length === 0 ? 'Ajoutez d’abord les enseignants' : undefined}>
+            <CalendarClock size={16} />
+            Importer les emplois du temps
+          </button>
+          <button className="btn-add" onClick={() => openModal('editEnseignant')}>
+            <Plus size={18} />
+            Ajouter un enseignant
+          </button>
+        </div>
       </div>
 
       {/* Search & Filters */}
@@ -453,127 +359,10 @@ export const EnseignantsPage: React.FC = () => {
         </button>
       </div>
 
-      {/* Filter panel */}
+      {/* Critères de sélection */}
       {showFilters && (
         <div className="filter-panel-v2">
-          {/* Header with clear */}
-          {hasActiveFilters && (
-            <div className="filter-panel-header">
-              <span className="filter-active-count">{filteredEnseignants.length} / {enseignants.length}</span>
-              <button className="btn-clear-filters" onClick={clearFilters}>
-                <X size={12} />
-                Effacer
-              </button>
-            </div>
-          )}
-
-          {/* Main row: left (matières + niveaux + toggles) | right (dispo grid) */}
-          <div className="filter-body">
-            {/* LEFT: matières, niveaux, toggles */}
-            <div className="filter-col">
-              <div className="filter-section-v2">
-                <label className="filter-section-label">Matières</label>
-                <div className="filter-chips-wrap">
-                  {distinctMatieres.map(m => (
-                    <button
-                      key={m}
-                      className={`filter-chip-v2 ${filterMatieres.includes(m) ? 'active' : ''}`}
-                      onClick={() => toggleMatiere(m)}
-                    >
-                      {m}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="filter-section-v2">
-                <label className="filter-section-label">Niveaux</label>
-                <div className="filter-chips-row">
-                  {NIVEAUX.map(n => (
-                    <button
-                      key={n}
-                      className={`filter-chip-v2 niveau ${filterNiveaux.includes(n) ? 'active' : ''}`}
-                      onClick={() => toggleNiveau(n)}
-                    >
-                      {n}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="filter-toggles-row">
-                <label
-                  className={`filter-toggle-row ${filterPP ? 'active' : ''}`}
-                  onClick={() => setFilterPP(!filterPP)}
-                >
-                  <Award size={14} />
-                  <span>PP</span>
-                  <div className={`toggle-switch-v2 ${filterPP ? 'on' : ''}`}>
-                    <div className="toggle-knob-v2" />
-                  </div>
-                </label>
-
-                <label
-                  className={`filter-toggle-row ${filterDistanceActive ? 'active' : ''}`}
-                  onClick={() => setFilterDistanceActive(!filterDistanceActive)}
-                >
-                  <MapPin size={14} />
-                  <span>Distance</span>
-                  <div className={`toggle-switch-v2 ${filterDistanceActive ? 'on' : ''}`}>
-                    <div className="toggle-knob-v2" />
-                  </div>
-                </label>
-              </div>
-              {filterDistanceActive && (
-                <div className="filter-slider-row">
-                  <input
-                    type="range"
-                    min={1}
-                    max={maxDistanceEnseignants}
-                    value={filterDistanceMax}
-                    onChange={e => setFilterDistanceMax(Number(e.target.value))}
-                  />
-                  <span className="slider-value">{filterDistanceMax} km</span>
-                </div>
-              )}
-            </div>
-
-            {/* RIGHT: dispo grid */}
-            <div className="filter-col-right">
-              <label className="filter-section-label">
-                <CalendarDays size={12} />
-                Disponibilité
-              </label>
-              <div className="filter-dj-grid">
-                <div className="filter-dj-header">
-                  <span className="filter-dj-label-col" />
-                  {JOURS.map(j => (
-                    <span key={j} className="filter-dj-jour">{j.slice(0, 3)}</span>
-                  ))}
-                </div>
-                {['Matin', 'Après-midi'].map(periode => (
-                  <div key={periode} className="filter-dj-row">
-                    <span className="filter-dj-label-col">{periode === 'Après-midi' ? 'AP' : 'AM'}</span>
-                    {JOURS.map(jour => {
-                      const id = `${jour.toLowerCase()}_${periode === 'Matin' ? 'matin' : 'aprem'}`;
-                      const isSelected = filterDemiJournees.includes(id);
-                      return (
-                        <button
-                          key={id}
-                          type="button"
-                          className={`filter-dj-cell ${isSelected ? 'selected' : ''}`}
-                          title={`${jour} ${periode}`}
-                          onClick={() => toggleDemiJournee(id)}
-                        >
-                          {isSelected ? '✓' : ''}
-                        </button>
-                      );
-                    })}
-                  </div>
-                ))}
-              </div>
-            </div>  {/* /filter-col-right */}
-          </div>
+          <EnseignantFiltreEditor enseignants={enseignants} filtre={filtre} onChange={setFiltre} />
         </div>
       )}
 
@@ -623,6 +412,8 @@ export const EnseignantsPage: React.FC = () => {
           )}
         </div>
       )}
+
+      {showEdtImport && <ImportEdtModal onClose={() => setShowEdtImport(false)} />}
 
       {/* Loading state */}
       {loading && enseignants.length === 0 && (

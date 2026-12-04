@@ -380,6 +380,26 @@
   color: var(--danger-text-strong);
 }
 
+.indispo-view-cell.cours {
+  background: var(--accent);
+  color: var(--text-on-accent, #fff);
+  font-size: 0.7rem;
+  font-weight: 600;
+}
+
+.indispo-view-cell.cours-partiel {
+  background: var(--accent-soft, var(--surface-alt));
+  border: 1px solid var(--accent);
+  color: var(--text);
+  font-size: 0.7rem;
+  font-weight: 600;
+}
+
+.indispo-view-cell.libre {
+  background: var(--surface-alt);
+  border: 1px dashed var(--border);
+}
+
 /* Tags */
 .tags-list {
   display: flex;

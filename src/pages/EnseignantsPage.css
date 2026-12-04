@@ -66,6 +66,37 @@
   box-shadow: 0 4px 12px rgba(79, 70, 229, 0.4);
 }
 
+.header-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.btn-secondary-v2 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 0.9rem;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.btn-secondary-v2:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.btn-secondary-v2:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
 /* ============================================================ */
 /* TOOLBAR V2                                                   */
 /* ============================================================ */

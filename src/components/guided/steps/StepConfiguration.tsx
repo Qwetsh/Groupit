@@ -3,7 +3,7 @@
 // ============================================================
 
 import { useState, useCallback, useEffect, useMemo } from 'react';
-import { ChevronRight, Check, GraduationCap, AlertTriangle, Shuffle, GripVertical, Filter, Clock, ShieldCheck, Calendar, CalendarOff, MapPin } from 'lucide-react';
+import { ChevronRight, Check, GraduationCap, AlertTriangle, Shuffle, GripVertical, Clock, ShieldCheck, Calendar, CalendarOff } from 'lucide-react';
 import { calculateDistance } from '../../../algorithms';
 import { COLLEGE_GEO } from '../../../domain/college';
 import { DndContext, DragOverlay, closestCenter, PointerSensor, useSensor, useSensors, type DragEndEvent, type DragStartEvent } from '@dnd-kit/core';
@@ -15,7 +15,8 @@ import { useEleveStore } from '../../../stores/eleveStore';
 import { useEnseignantStore } from '../../../stores/enseignantStore';
 import { useJuryStore } from '../../../stores/juryStore';
 import type { Scenario, Enseignant, Jury } from '../../../domain/models';
-import { libelleMatiere } from '../../../domain/models';
+import { appliquerFiltre, filtreActif, FILTRE_VIDE, type FiltreEnseignants, type TypeCondition } from '../../../domain/enseignantFiltre';
+import { EnseignantFiltreEditor } from '../../enseignant/EnseignantFiltreEditor';
 import { passagesMaxParJury } from '../../../algorithms/timeSlots';
 import '../GuidedMode.css';
 
@@ -214,9 +215,7 @@ export function StepConfiguration({ onNext, onBack, lanceLeCalcul = false }: Ste
   const [dureeTiersTemps, setDureeTiersTemps] = useState(7);
   // Plusieurs demi-journées : remplir la première d’abord, ou répartir à parts égales
   const [distributionCreneaux, setDistributionCreneaux] = useState<'fill_first' | 'distribute_evenly'>('fill_first');
-  const [filterNiveaux, setFilterNiveaux] = useState<Set<string>>(new Set());
-  const [filterMatieres, setFilterMatieres] = useState<Set<string>>(new Set());
-  const [filterDistanceMax, setFilterDistanceMax] = useState<number>(0); // 0 = no filter
+  const [filtreEnseignants, setFiltreEnseignants] = useState<FiltreEnseignants>(FILTRE_VIDE);
 
   // Stage-specific state
   const [distanceMaxKm, setDistanceMaxKm] = useState(20);
@@ -278,28 +277,6 @@ export function StepConfiguration({ onNext, onBack, lanceLeCalcul = false }: Ste
     ? 'Sélectionnez au moins un enseignant tuteur.'
     : null;
 
-  // Distinct niveaux and matières for filters
-  const distinctNiveaux = useMemo(() => {
-    const niveaux = new Set<string>();
-    enseignants.forEach(e => {
-      e.classesEnCharge?.forEach(cls => {
-        const match = cls.match(/^(\d+)/);
-        if (match) niveaux.add(match[1] + 'e');
-      });
-    });
-    return Array.from(niveaux).sort();
-  }, [enseignants]);
-
-  // Une seule entrée par matière, même si elle est écrite de plusieurs façons
-  const distinctMatieres = useMemo(() => {
-    const mats = new Set<string>();
-    enseignants.forEach(e => {
-      const libelle = libelleMatiere(e.matierePrincipale);
-      if (libelle) mats.add(libelle);
-    });
-    return Array.from(mats).sort((a, b) => a.localeCompare(b, 'fr'));
-  }, [enseignants]);
-
   // Distance au collège pour chaque enseignant géocodé
   const distancesAuCollege = useMemo(() => {
     const map = new Map<string, number>();
@@ -311,73 +288,52 @@ export function StepConfiguration({ onNext, onBack, lanceLeCalcul = false }: Ste
     return map;
   }, [enseignants]);
 
-  // Max distance parmi les enseignants géocodés (pour le slider)
-  const maxDistanceCollege = useMemo(() => {
-    let max = 0;
-    distancesAuCollege.forEach(d => { if (d > max) max = d; });
-    return Math.ceil(max);
-  }, [distancesAuCollege]);
+  // Enseignants qui répondent aux critères choisis
+  const filteredEnseignants = useMemo(
+    () => appliquerFiltre(enseignants, filtreEnseignants),
+    [enseignants, filtreEnseignants]
+  );
 
-  // Toggle filter helpers
-  const toggleFilterNiveau = useCallback((niveau: string) => {
-    setFilterNiveaux(prev => {
-      const next = new Set(prev);
-      if (next.has(niveau)) next.delete(niveau);
-      else next.add(niveau);
-      return next;
-    });
-  }, []);
-
-  const toggleFilterMatiere = useCallback((matiere: string) => {
-    setFilterMatieres(prev => {
-      const next = new Set(prev);
-      if (next.has(matiere)) next.delete(matiere);
-      else next.add(matiere);
-      return next;
-    });
-  }, []);
-
-  const hasActiveFilters = filterNiveaux.size > 0 || filterMatieres.size > 0 || filterDistanceMax > 0;
-
-  const clearFilters = useCallback(() => {
-    setFilterNiveaux(new Set());
-    setFilterMatieres(new Set());
-    setFilterDistanceMax(0);
-  }, []);
-
-  // Filtered enseignants for display
-  const filteredEnseignants = useMemo(() => {
-    let list = enseignants;
-    if (filterNiveaux.size > 0) {
-      list = list.filter(e =>
-        e.classesEnCharge?.some(cls => {
-          const match = cls.match(/^(\d+)/);
-          return match && filterNiveaux.has(match[1] + 'e');
-        })
-      );
-    }
-    if (filterMatieres.size > 0) {
-      list = list.filter(e => filterMatieres.has(libelleMatiere(e.matierePrincipale)));
-    }
-    if (filterDistanceMax > 0) {
-      list = list.filter(e => {
-        const dist = distancesAuCollege.get(e.id!);
-        // Garder les enseignants non géocodés (on ne peut pas les filtrer)
-        if (dist === undefined) return true;
-        return dist <= filterDistanceMax;
-      });
-    }
-    return list;
-  }, [enseignants, filterNiveaux, filterMatieres, filterDistanceMax, distancesAuCollege]);
-
-  // Select filtered enseignants
-  const selectFilteredEnseignants = useCallback(() => {
+  /** Remplace, complète ou réduit la sélection avec les enseignants affichés. */
+  const appliquerAuxAffiches = useCallback((action: 'remplacer' | 'ajouter' | 'retirer') => {
+    const affiches = filteredEnseignants.map(e => e.id!);
     setSelectedEnseignantIds(prev => {
+      if (action === 'remplacer') return new Set(affiches);
       const next = new Set(prev);
-      filteredEnseignants.forEach(e => next.add(e.id!));
+      affiches.forEach(id => (action === 'ajouter' ? next.add(id) : next.delete(id)));
       return next;
     });
   }, [filteredEnseignants]);
+
+  // Sélecteur d'enseignants (critères, sélections enregistrées, actions).
+  // Fonction appelée au rendu : les actions « Tous » / « Aucun » sont déclarées plus bas.
+  const renderSelecteur = (typesProposes: TypeCondition[]) => {
+    const n = filteredEnseignants.length;
+    return (
+      <EnseignantFiltreEditor
+        enseignants={enseignants}
+        filtre={filtreEnseignants}
+        onChange={setFiltreEnseignants}
+        typesProposes={typesProposes}
+      >
+        {filtreActif(filtreEnseignants) && n > 0 && (
+          <>
+            <button className="btn btn-text" onClick={() => appliquerAuxAffiches('remplacer')}>
+              Ne garder que ces {n}
+            </button>
+            <button className="btn btn-text" onClick={() => appliquerAuxAffiches('ajouter')}>
+              + Ajouter
+            </button>
+            <button className="btn btn-text" onClick={() => appliquerAuxAffiches('retirer')}>
+              − Retirer
+            </button>
+          </>
+        )}
+        <button className="btn btn-text" onClick={selectAllEnseignants}>Tous</button>
+        <button className="btn btn-text" onClick={deselectAllEnseignants}>Aucun</button>
+      </EnseignantFiltreEditor>
+    );
+  };
 
   // Get jurys for created scenario
   const scenarioJurys = createdScenarioId ? getJurysByScenario(createdScenarioId) : [];
@@ -1095,59 +1051,7 @@ export function StepConfiguration({ onNext, onBack, lanceLeCalcul = false }: Ste
                 Enseignants tuteurs
               </label>
 
-              <div className="ens-filters-bar">
-                <div className="ens-filter-group">
-                  <span className="ens-filter-label">
-                    <Filter size={14} />
-                    Niveaux
-                  </span>
-                  <div className="ens-filter-chips">
-                    {distinctNiveaux.map(n => (
-                      <button
-                        key={n}
-                        className={clsx('filter-chip', filterNiveaux.has(n) && 'active')}
-                        onClick={() => toggleFilterNiveau(n)}
-                      >
-                        {n}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="ens-filter-group">
-                  <span className="ens-filter-label">Matières</span>
-                  <div className="ens-filter-chips">
-                    {distinctMatieres.map(m => (
-                      <button
-                        key={m}
-                        className={clsx('filter-chip', filterMatieres.has(m) && 'active')}
-                        onClick={() => toggleFilterMatiere(m)}
-                      >
-                        {m}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="ens-filter-actions">
-                  {hasActiveFilters && (
-                    <>
-                      <button className="btn btn-text" onClick={selectFilteredEnseignants}>
-                        + {filteredEnseignants.length} affichés
-                      </button>
-                      <button className="btn btn-text" onClick={clearFilters}>
-                        Effacer filtres
-                      </button>
-                    </>
-                  )}
-                  <button className="btn btn-text" onClick={selectAllEnseignants}>
-                    Tous
-                  </button>
-                  <button className="btn btn-text" onClick={deselectAllEnseignants}>
-                    Aucun
-                  </button>
-                </div>
-              </div>
+              {renderSelecteur(['niveau', 'pp', 'cours', 'classe', 'distance'])}
 
               <div className="calculation-preview">
                 <div className="calc-item">
@@ -1172,7 +1076,7 @@ export function StepConfiguration({ onNext, onBack, lanceLeCalcul = false }: Ste
                   </button>
                 ))}
                 {filteredEnseignants.length === 0 && enseignants.length > 0 && (
-                  <p className="no-data-warning">Aucun enseignant ne correspond aux filtres.</p>
+                  <p className="no-data-warning">Aucun enseignant ne correspond aux critères.</p>
                 )}
               </div>
               {enseignants.length === 0 && (
@@ -1193,83 +1097,7 @@ export function StepConfiguration({ onNext, onBack, lanceLeCalcul = false }: Ste
                 Enseignants pour les jurys
               </label>
 
-              {/* Filters */}
-              <div className="ens-filters-bar">
-                <div className="ens-filter-group">
-                  <span className="ens-filter-label">
-                    <Filter size={14} />
-                    Niveaux
-                  </span>
-                  <div className="ens-filter-chips">
-                    {distinctNiveaux.map(n => (
-                      <button
-                        key={n}
-                        className={clsx('filter-chip', filterNiveaux.has(n) && 'active')}
-                        onClick={() => toggleFilterNiveau(n)}
-                      >
-                        {n}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="ens-filter-group">
-                  <span className="ens-filter-label">Matières</span>
-                  <div className="ens-filter-chips">
-                    {distinctMatieres.map(m => (
-                      <button
-                        key={m}
-                        className={clsx('filter-chip', filterMatieres.has(m) && 'active')}
-                        onClick={() => toggleFilterMatiere(m)}
-                      >
-                        {m}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                {maxDistanceCollege > 0 && (
-                  <div className="ens-filter-group">
-                    <span className="ens-filter-label">
-                      <MapPin size={14} />
-                      Distance max au collège
-                    </span>
-                    <div className="ens-filter-slider">
-                      <input
-                        type="range"
-                        min={0}
-                        max={maxDistanceCollege}
-                        step={1}
-                        value={filterDistanceMax}
-                        onChange={(e) => setFilterDistanceMax(parseInt(e.target.value))}
-                        className="distance-slider"
-                      />
-                      <span className="slider-value">
-                        {filterDistanceMax > 0 ? `≤ ${filterDistanceMax} km` : 'Tous'}
-                      </span>
-                    </div>
-                  </div>
-                )}
-
-                <div className="ens-filter-actions">
-                  {hasActiveFilters && (
-                    <>
-                      <button className="btn btn-text" onClick={selectFilteredEnseignants}>
-                        + {filteredEnseignants.length} affichés
-                      </button>
-                      <button className="btn btn-text" onClick={clearFilters}>
-                        Effacer filtres
-                      </button>
-                    </>
-                  )}
-                  <button className="btn btn-text" onClick={selectAllEnseignants}>
-                    Tous
-                  </button>
-                  <button className="btn btn-text" onClick={deselectAllEnseignants}>
-                    Aucun
-                  </button>
-                </div>
-              </div>
+              {renderSelecteur(['niveau', 'pp', 'cours', 'dispo', 'matiere'])}
 
               <div className="enseignant-grid compact">
                 {filteredEnseignants.map(ens => {
@@ -1295,7 +1123,7 @@ export function StepConfiguration({ onNext, onBack, lanceLeCalcul = false }: Ste
                   );
                 })}
                 {filteredEnseignants.length === 0 && enseignants.length > 0 && (
-                  <p className="no-data-warning">Aucun enseignant ne correspond aux filtres.</p>
+                  <p className="no-data-warning">Aucun enseignant ne correspond aux critères.</p>
                 )}
               </div>
               {enseignants.length === 0 && (

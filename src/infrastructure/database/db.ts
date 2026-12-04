@@ -13,6 +13,7 @@ import type {
   Stage,
   FieldDefinition,
   ScenarioArchive,
+  EnseignantSelection,
 } from '../../domain/models';
 import type { GeoCacheEntry, RouteCacheEntry } from '../geo/types';
 
@@ -46,6 +47,7 @@ export class GroupitDB extends Dexie {
   routeCache!: Table<RouteCacheEntry, string>;
   fieldDefinitions!: Table<FieldDefinition, string>;
   scenarioArchives!: Table<ScenarioArchive, string>;
+  enseignantSelections!: Table<EnseignantSelection, string>;
 
   constructor() {
     super('GroupitDB');
@@ -147,6 +149,11 @@ export class GroupitDB extends Dexie {
       historiqueRuns: null, // Supprime la table
     });
 
+    // Version 9 - Sélections d'enseignants enregistrées (critères nommés)
+    this.version(9).stores({
+      enseignantSelections: 'id, nom, createdAt',
+    });
+
     // Hooks pour mise à jour automatique des timestamps
     this.eleves.hook('creating', (_primKey, obj) => {
       if (keepsOwnTimestamps(obj)) return;
@@ -225,6 +232,16 @@ export class GroupitDB extends Dexie {
     this.scenarioArchives.hook('creating', (_primKey, obj) => {
       obj.createdAt = new Date();
     });
+
+    this.enseignantSelections.hook('creating', (_primKey, obj) => {
+      if (keepsOwnTimestamps(obj)) return;
+      obj.createdAt = new Date();
+      obj.updatedAt = new Date();
+    });
+
+    this.enseignantSelections.hook('updating', (modifications) => {
+      return { ...modifications, updatedAt: new Date() };
+    });
   }
 }
 
@@ -243,6 +260,7 @@ export async function clearAllData(): Promise<void> {
     db.stages,
     db.fieldDefinitions,
     db.scenarioArchives,
+    db.enseignantSelections,
   ], async () => {
     await db.eleves.clear();
     await db.enseignants.clear();
@@ -253,6 +271,7 @@ export async function clearAllData(): Promise<void> {
     await db.stages.clear();
     await db.fieldDefinitions.clear();
     await db.scenarioArchives.clear();
+    await db.enseignantSelections.clear();
   });
 }
 
@@ -274,12 +293,13 @@ export interface ExportedData {
   stages: Stage[];
   fieldDefinitions: FieldDefinition[];
   scenarioArchives: ScenarioArchive[];
+  enseignantSelections?: EnseignantSelection[];
 }
 
 export async function exportAllData(): Promise<ExportedData> {
   return db.transaction('r', [
     db.eleves, db.enseignants, db.affectations, db.scenarios,
-    db.groupes, db.jurys, db.stages, db.fieldDefinitions, db.scenarioArchives,
+    db.groupes, db.jurys, db.stages, db.fieldDefinitions, db.scenarioArchives, db.enseignantSelections,
   ], async () => ({
     eleves: await db.eleves.toArray(),
     enseignants: await db.enseignants.toArray(),
@@ -290,6 +310,7 @@ export async function exportAllData(): Promise<ExportedData> {
     stages: await db.stages.toArray(),
     fieldDefinitions: await db.fieldDefinitions.toArray(),
     scenarioArchives: await db.scenarioArchives.toArray(),
+    enseignantSelections: await db.enseignantSelections.toArray(),
   }));
 }
 
@@ -314,6 +335,7 @@ export async function importAllData(data: Partial<ExportedData>): Promise<void> 
   if (data.stages) validateRecords(data.stages, 'stages');
   if (data.fieldDefinitions) validateRecords(data.fieldDefinitions, 'fieldDefinitions');
   if (data.scenarioArchives) validateRecords(data.scenarioArchives, 'scenarioArchives');
+  if (data.enseignantSelections) validateRecords(data.enseignantSelections, 'enseignantSelections');
 
   await db.transaction('rw', [
     db.eleves,
@@ -325,6 +347,7 @@ export async function importAllData(data: Partial<ExportedData>): Promise<void> 
     db.stages,
     db.fieldDefinitions,
     db.scenarioArchives,
+    db.enseignantSelections,
   ], async () => {
     if (data.eleves) await db.eleves.bulkPut(data.eleves);
     if (data.enseignants) await db.enseignants.bulkPut(data.enseignants);
@@ -335,5 +358,6 @@ export async function importAllData(data: Partial<ExportedData>): Promise<void> 
     if (data.stages) await db.stages.bulkPut(data.stages);
     if (data.fieldDefinitions) await db.fieldDefinitions.bulkPut(data.fieldDefinitions);
     if (data.scenarioArchives) await db.scenarioArchives.bulkPut(data.scenarioArchives);
+    if (data.enseignantSelections) await db.enseignantSelections.bulkPut(data.enseignantSelections);
   });
 }
