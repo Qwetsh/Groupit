@@ -27,8 +27,8 @@ import type {
   StageMatchingOptions,
   GeoPoint,
 } from '../infrastructure/geo/types';
-import { DEFAULT_STAGE_MATCHING_OPTIONS, toGeoStatus, toExclusionType } from '../infrastructure/geo/types';
-import { buildRoutePairsMap, getRoutePair, estimateRoute, estimateDetourKm } from '../infrastructure/geo';
+import { DEFAULT_STAGE_MATCHING_OPTIONS, toGeoStatus, parseExclusionType } from '../infrastructure/geo/types';
+import { buildRoutePairsMap, getRoutePair, estimateRoute, estimateDetourKm, normalizeAddress } from '../infrastructure/geo';
 
 // ============================================================
 // TYPES INTERNES
@@ -63,6 +63,12 @@ interface SolverContext {
   avgLoad: number;
   /** Nombre minimum de stages par enseignant (protégé par la recherche locale) */
   minLoads: Map<string, number>;
+  /**
+   * Le minimum n'est protégé qu'une fois imposé par `enforceMinimumLoads` :
+   * avant, il figerait les unités mal placées chez un enseignant encore sous
+   * son minimum.
+   */
+  minActive: boolean;
 }
 
 // ============================================================
@@ -248,6 +254,14 @@ function pairFor(ctx: SolverContext, stage: StageGeoInfo, ensId: string): Teache
 }
 
 /**
+ * Position d'un stage, ou celle de son groupe s'il n'a pas été géocodé mais
+ * partage l'adresse d'un stage localisé.
+ */
+function clusterGeo(ctx: SolverContext, stage: StageGeoInfo): GeoPoint | undefined {
+  return stage.geo ?? ctx.clusterOf.get(stage.stageId)?.stages.find(s => s.geo)?.geo;
+}
+
+/**
  * Détour pour passer par le stage sur le trajet collège → domicile :
  * (collège → stage) + (stage → domicile) − (collège → domicile).
  * Indéfini si le collège, le stage ou le domicile n'est pas localisé.
@@ -263,13 +277,21 @@ function detourFor(
   if (cached !== undefined) return cached ?? undefined;
 
   const college = ctx.opts.collegeGeo;
+  // Un stage sans coordonnées regroupé par adresse prend celles de son groupe
+  const located = stage.geo ? stage : ctx.clusterOf.get(stage.stageId)?.stages.find(s => s.geo);
   let detour: Detour | null = null;
-  if (college && stage.geo && ens.homeGeo) {
-    const collegeStage = stage.collegeRoute ?? estimateRoute(college, stage.geo);
-    const collegeHome = ens.collegeRoute ?? estimateRoute(college, ens.homeGeo);
+  if (college && located?.geo && ens.homeGeo) {
+    // Les trois branches viennent de la même source : un trajet routier
+    // combiné à des estimations à vol d'oiseau fausserait le détour.
+    const real = !!located.collegeRoute && !located.collegeRoute.estimated
+      && !!ens.collegeRoute && !ens.collegeRoute.estimated
+      && !pair.estimated;
+    const collegeStage = real ? located.collegeRoute! : estimateRoute(college, located.geo);
+    const collegeHome = real ? ens.collegeRoute! : estimateRoute(college, ens.homeGeo);
+    const homeStage = real ? pair : estimateRoute(ens.homeGeo, located.geo);
     detour = {
-      detourMin: Math.max(0, collegeStage.durationMin + pair.durationMin - collegeHome.durationMin),
-      detourKm: Math.max(0, collegeStage.distanceKm + pair.distanceKm - collegeHome.distanceKm),
+      detourMin: Math.max(0, collegeStage.durationMin + homeStage.durationMin - collegeHome.durationMin),
+      detourKm: Math.max(0, collegeStage.distanceKm + homeStage.distanceKm - collegeHome.distanceKm),
     };
   }
   ctx.detourCache.set(key, detour);
@@ -312,6 +334,9 @@ interface ScoringContext {
 const DETOUR_MIN_SCALE = 30;
 const DETOUR_KM_SCALE = 25;
 
+/** Pénalité de surcharge : BALANCE_OVERLOAD × (charge / cible − 1)² au-dessus de la cible */
+const BALANCE_OVERLOAD = 1000;
+
 function saturatingScore(value: number, scale: number): number {
   return 100 * (1 - Math.exp(-Math.max(0, value) / scale));
 }
@@ -347,11 +372,14 @@ function computeCandidateScore(
   }
 
   // Équilibrage — charge rapportée à la cible (pondérée par heures si activé) :
-  // 0 pour un enseignant sans stage, 50 à la cible, 100 au double. Le critère
-  // attire donc vers les moins chargés, pas seulement loin des plus chargés :
-  // sans cela, le détour laisserait sans stage ceux qui habitent près du collège.
+  // 0 pour un enseignant sans stage, 50 à la cible. Le critère attire donc
+  // vers les moins chargés : sans cela, le détour laisserait sans stage ceux
+  // qui habitent près du collège. Au-dessus de la cible, la pénalité croît
+  // avec le carré de l'excès : chaque stage de plus coûte davantage que le
+  // précédent, ce qui retient les enseignants déjà bien servis.
   const target = ctx.targetLoad && ctx.targetLoad > 0 ? ctx.targetLoad : avgLoad;
-  const scoreEquilibrage = target > 0 ? Math.min(currentLoad / target, 2) * 50 : 0;
+  const ratio = target > 0 ? currentLoad / target : 0;
+  const scoreEquilibrage = ratio * 50 + BALANCE_OVERLOAD * Math.max(0, ratio - 1) ** 2;
 
   const scoreElevesEnCours = ctx.isEleveEnCours ? 0 : 100;
   const scorePP = ctx.isProfPrincipal ? 0 : 100;
@@ -368,8 +396,18 @@ function computeCandidateScore(
     + poidsTournee * scoreTournee) / totalPoids;
 }
 
+/** « 3e A », « 3ème A », « 3A » et « 3 a » désignent la même classe */
+function normalizeClasse(classe: string): string {
+  return classe
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[̀-ͯ]/g, '')
+    .replace(/[^a-z0-9]/g, '')
+    .replace(/^(\d+)(?:eme|e)(?=[a-z0-9]+$)/, '$1');
+}
+
 /**
- * Vérifie les exclusions déclarées par l'enseignant (élève ou zone).
+ * Vérifie les exclusions déclarées par l'enseignant (classe, élève ou zone).
  *
  * Une exclusion n'est jamais relâchée : elle s'applique aussi aux affectations
  * de repli, contrairement aux limites de trajet.
@@ -381,6 +419,11 @@ function checkExclusions(
   if (!enseignant.exclusions) return { valid: true };
 
   for (const exclusion of enseignant.exclusions) {
+    if (exclusion.type === 'classe' && stage.eleveClasse
+      && normalizeClasse(exclusion.value) === normalizeClasse(stage.eleveClasse)) {
+      return { valid: false, reason: `Exclusion classe: ${exclusion.value}` };
+    }
+
     if (exclusion.type === 'eleve' && exclusion.value === stage.eleveId) {
       return { valid: false, reason: `Exclusion élève: ${exclusion.reason || 'Non spécifié'}` };
     }
@@ -439,31 +482,56 @@ function checkHardConstraints(
 // GROUPES - Stages au même endroit (< clusterDistanceKm)
 // ============================================================
 
+/** Adresse comparable : casse, accents, ponctuation et espaces ignorés */
+function addressKey(address: string | undefined): string {
+  return normalizeAddress(address ?? '').replace(/[,-]/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
 /**
  * Regroupe les stages géographiquement proches (< clusterDistanceKm du
- * représentant). Les stages sans coordonnées restent seuls.
+ * représentant). Un stage sans coordonnées rejoint le groupe d'un stage à la
+ * même adresse (normalisée), localisé ou non : deux élèves au même endroit
+ * restent chez le même enseignant même si le géocodage a échoué.
  */
 function buildClusters(stages: StageGeoInfo[], maxDistanceKm: number): StageCluster[] {
   const clusters: StageCluster[] = [];
   const assigned = new Set<string>();
 
   for (const stage of stages) {
-    if (assigned.has(stage.stageId)) continue;
+    if (assigned.has(stage.stageId) || !stage.geo) continue;
 
     const cluster: StageGeoInfo[] = [stage];
     assigned.add(stage.stageId);
-
-    if (stage.geo) {
-      for (const other of stages) {
-        if (assigned.has(other.stageId) || !other.geo) continue;
-        if (distanceBetween(stage.geo, other.geo) <= maxDistanceKm) {
-          cluster.push(other);
-          assigned.add(other.stageId);
-        }
+    for (const other of stages) {
+      if (assigned.has(other.stageId) || !other.geo) continue;
+      if (distanceBetween(stage.geo, other.geo) <= maxDistanceKm) {
+        cluster.push(other);
+        assigned.add(other.stageId);
       }
     }
-
     clusters.push({ id: stage.stageId, stages: cluster, representative: stage });
+  }
+
+  const byAddress = new Map<string, StageCluster>();
+  for (const cluster of clusters) {
+    for (const s of cluster.stages) {
+      const key = addressKey(s.address);
+      if (key && !byAddress.has(key)) byAddress.set(key, cluster);
+    }
+  }
+
+  for (const stage of stages) {
+    if (assigned.has(stage.stageId)) continue;
+    assigned.add(stage.stageId);
+    const key = addressKey(stage.address);
+    const existing = key ? byAddress.get(key) : undefined;
+    if (existing) {
+      existing.stages.push(stage);
+      continue;
+    }
+    const cluster: StageCluster = { id: stage.stageId, stages: [stage], representative: stage };
+    clusters.push(cluster);
+    if (key) byAddress.set(key, cluster);
   }
 
   return clusters;
@@ -883,7 +951,7 @@ function computeMinLoads(
  * l'enseignant sous son minimum (ou s'il y était déjà et ne descend pas).
  */
 function keepsMinimum(ctx: SolverContext, state: SolverState, ensId: string, delta: number): boolean {
-  if (delta >= 0) return true;
+  if (!ctx.minActive || delta >= 0) return true;
   const min = ctx.minLoads.get(ensId) ?? 0;
   return loadOf(state, ensId) + delta >= min;
 }
@@ -986,6 +1054,7 @@ function insertWithEjection(
 
     for (const v of unitsByEns.get(idB) ?? []) {
       if (loadOf(state, idB) - v.length + unit.length > ensB.capacityMax) continue;
+      if (!keepsMinimum(ctx, state, idB, unit.length - v.length)) continue;
       const vCurrent = scoreUnit(ctx, state, ensB, v, loadOf(state, idB) - v.length, stageById) ?? 0;
 
       for (const ensC of ctx.enseignants) {
@@ -1060,12 +1129,11 @@ function assignRemainingWhole(
   state: SolverState,
   clusters: StageCluster[],
   isCandidate: (ens: EnseignantGeoInfo, stage: StageGeoInfo) => boolean,
-  rank: (a: EnseignantGeoInfo, b: EnseignantGeoInfo, stage: StageGeoInfo) => number,
-  stageFilter: (stage: StageGeoInfo) => boolean = () => true
+  rank: (a: EnseignantGeoInfo, b: EnseignantGeoInfo, stage: StageGeoInfo) => number
 ): number {
   let count = 0;
   for (const cluster of clusters) {
-    const remaining = cluster.stages.filter(s => !state.affectations.has(s.stageId) && stageFilter(s));
+    const remaining = cluster.stages.filter(s => !state.affectations.has(s.stageId));
     if (remaining.length === 0) continue;
 
     const whole = ctx.enseignants
@@ -1136,17 +1204,18 @@ function fallbackCollegeAssignment(ctx: SolverContext, state: SolverState): numb
 
   const count = assignRemainingWhole(
     ctx, state, clusters,
-    (ens, stage) =>
-      !!ens.homeGeo && !!stage.geo &&
-      isEligibleForFallback(ens, stage) &&
-      isInDirectionalCone(college, ens.homeGeo, stage.geo, maxAngleDeg),
+    (ens, stage) => {
+      const geo = clusterGeo(ctx, stage);
+      return !!ens.homeGeo && !!geo &&
+        isEligibleForFallback(ens, stage) &&
+        isInDirectionalCone(college, ens.homeGeo, geo, maxAngleDeg);
+    },
     (a, b, stage) => {
       const da = estimateDetourKm(college, a.homeGeo!, stage.geo!);
       const db = estimateDetourKm(college, b.homeGeo!, stage.geo!);
       if (Math.abs(da - db) > 0.5) return da - db;
       return (b.capacityMax - loadOf(state, b.enseignantId)) - (a.capacityMax - loadOf(state, a.enseignantId));
-    },
-    stage => !!stage.geo
+    }
   );
 
   if (ctx.opts.verbose) {
@@ -1212,6 +1281,7 @@ export function solveStageMatching(
     targetLoads: computeTargetLoads(enseignants, stages.length, !!opts.equilibrageWeightByHours),
     avgLoad: enseignants.length > 0 ? stages.length / enseignants.length : 0,
     minLoads: new Map(),
+    minActive: false,
   };
   ctx.minLoads = computeMinLoads(enseignants, ctx.targetLoads, opts.chargeMinRatio ?? 0);
   const stageById = new Map(stages.map(s => [s.stageId, s]));
@@ -1235,6 +1305,7 @@ export function solveStageMatching(
   }
 
   // Phase 2 bis : minimum par enseignant, puis recherche locale qui le respecte
+  ctx.minActive = true;
   if (enforceMinimumLoads(ctx, state, stageById) > 0 && opts.useLocalSearch) {
     localSearch(ctx, state, stageById);
   }
@@ -1295,8 +1366,8 @@ export function solveStageMatching(
           score: computeCandidateScore(pair, loadOf(state, enseignantId), ctx.avgLoad, opts, scoring),
           explication: `${ens.prenom} ${ens.nom} - Trajet: ${Math.round(pair.distanceKm)}km, ${Math.round(pair.durationMin)}min${detourTxt}`,
         });
-      } else if (isFallbackCollege && opts.collegeGeo && stage.geo) {
-        const distanceFromCollege = distanceBetween(opts.collegeGeo, stage.geo);
+      } else if (isFallbackCollege && opts.collegeGeo && clusterGeo(ctx, stage)) {
+        const distanceFromCollege = distanceBetween(opts.collegeGeo, clusterGeo(ctx, stage)!);
         affectations.push({
           stageId: stage.stageId,
           eleveId: stage.eleveId,
@@ -1465,10 +1536,13 @@ export function toEnseignantGeoInfo(ens: {
     estProfPrincipal: ens.estProfPrincipal,
     classePP: ens.classePP,
     heures3e: ens.heures3eReelles ?? ens.heuresParNiveau?.['3e'],
-    exclusions: ens.stageExclusions?.map(e => ({
-      type: toExclusionType(e.type),
-      value: e.value,
-      reason: e.reason,
-    })),
+    exclusions: ens.stageExclusions?.flatMap(e => {
+      const type = parseExclusionType(e.type);
+      if (!type) {
+        console.warn(`[StageSolver] Exclusion ignorée, type inconnu « ${e.type} » (${ens.prenom} ${ens.nom})`);
+        return [];
+      }
+      return [{ type, value: e.value, reason: e.reason }];
+    }),
   };
 }

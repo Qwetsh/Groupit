@@ -163,6 +163,8 @@ export interface StageGeoInfo {
 export interface RouteMetricsLite {
   distanceKm: number;
   durationMin: number;
+  /** Estimé à vol d'oiseau faute d'itinéraire calculé */
+  estimated?: boolean;
 }
 
 /**
@@ -202,6 +204,16 @@ export function toExclusionType(value: string): StageExclusionType {
   return isExclusionType(value) ? value : 'classe';
 }
 
+/**
+ * Lit un type d'exclusion saisi ou importé (casse et espaces ignorés).
+ * Un type inconnu donne undefined : mieux vaut ignorer l'exclusion que la
+ * transformer en exclusion de classe qui ne correspond à rien.
+ */
+export function parseExclusionType(value: string | undefined): StageExclusionType | undefined {
+  const v = (value ?? '').trim().toLowerCase();
+  return isExclusionType(v) ? v : undefined;
+}
+
 export interface StageExclusion {
   type: StageExclusionType;
   value: string;                  // ex: "3A", "eleveId123", "Paris 15e"
@@ -218,6 +230,8 @@ export interface TeacherStagePair {
   durationMin: number;
   isValid: boolean;               // Respecte les contraintes dures
   invalidReason?: string;
+  /** Estimé à vol d'oiseau faute d'itinéraire calculé */
+  estimated?: boolean;
 }
 
 /**

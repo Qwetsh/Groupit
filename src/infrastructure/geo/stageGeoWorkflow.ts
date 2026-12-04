@@ -338,6 +338,7 @@ export async function computeRoutePairs(
           distanceKm: directDist * 1.3,
           durationMin: (directDist * 1.3 / 50) * 60,
           isValid: true,
+          estimated: true,
         });
       }
     }
@@ -406,9 +407,9 @@ export async function computeCollegeRoutes(
     const metrics = await Promise.all(batch.map(t => getRouteMetrics(collegeGeo, t.to).catch(() => null)));
 
     batch.forEach((t, k) => {
-      let m = metrics[k];
+      let m: RouteMetricsLite | null = metrics[k];
       if (!m) {
-        m = estimateRoute(collegeGeo, t.to);
+        m = { ...estimateRoute(collegeGeo, t.to), estimated: true };
         result.estimated++;
       }
       (t.kind === 'stage' ? result.stages : result.enseignants).set(t.id, m);

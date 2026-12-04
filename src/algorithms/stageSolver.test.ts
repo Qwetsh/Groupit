@@ -5,6 +5,7 @@
 import { describe, it, expect } from 'vitest';
 import { solveStageMatching, toEnseignantGeoInfo } from './stageSolver';
 import { selectCandidateTeachers, selectCandidatePairs } from '../infrastructure/geo/stageGeoWorkflow';
+import { estimateRoute } from '../infrastructure/geo';
 import type {
   StageGeoInfo,
   EnseignantGeoInfo,
@@ -843,5 +844,92 @@ describe('Relecture - minimum et lieux déjà partagés', () => {
       ...base, chargeMinRatio: 1,
     });
     expect(new Set(result.affectations.map(a => a.enseignantId)).size).toBe(1);
+  });
+});
+
+describe('Relecture - stages sans coordonnées à la même adresse', () => {
+  const sansGeo = (id: string, address: string): StageGeoInfo => ({
+    stageId: id, eleveId: `eleve-${id}`, address, geoStatus: 'error',
+  });
+  const enseignants = [makeEnseignant('e1', 49.2, 6.2), makeEnseignant('e2', 49.3, 6.2)];
+
+  it('deux stages non géocodés à la même adresse vont au même enseignant', () => {
+    const stages = [
+      sansGeo('a', '12 rue des Lilas, 57000 Metz'),
+      sansGeo('b', '12 Rue des lilas 57000 METZ'),
+    ];
+    const result = solveStageMatching(stages, enseignants, [], { chargeMinRatio: 0 });
+    expect(result.affectations).toHaveLength(2);
+    expect(new Set(result.affectations.map(a => a.enseignantId)).size).toBe(1);
+  });
+
+  it('un stage non géocodé rejoint le stage localisé à la même adresse', () => {
+    const stages = [
+      makeStage('a', 49.25, 6.2, { address: '3 place de la Gare, Metz' }),
+      sansGeo('b', '3 Place de la Gare Metz'),
+    ];
+    const pairs = [makePair('a', 'e1', 5, 8), makePair('a', 'e2', 6, 9)];
+    const result = solveStageMatching(stages, enseignants, pairs, { chargeMinRatio: 0 });
+    const b = result.affectations.find(x => x.stageId === 'b')!;
+    expect(b.enseignantId).toBe(result.affectations.find(x => x.stageId === 'a')!.enseignantId);
+    expect(b.explication).not.toMatch(/🎲|📍/); // affectation normale, pas un repli
+    expect(result.stats.groupesScindes).toBe(0);
+  });
+
+  it('des adresses différentes ne sont pas regroupées', () => {
+    const stages = [sansGeo('a', '12 rue des Lilas, Metz'), sansGeo('b', '14 rue des Lilas, Metz')];
+    const result = solveStageMatching(stages, enseignants, [], { chargeMinRatio: 0 });
+    expect(new Set(result.affectations.map(a => a.enseignantId)).size).toBe(2);
+  });
+});
+
+describe('Relecture - équilibrage au-dessus de la cible', () => {
+  it('un enseignant un peu mieux placé ne prend pas tout au-delà de sa cible', () => {
+    // 6 stages isolés ; eA a 10 min de moins que eB pour chacun. Cible : 3 chacun.
+    const stages = Array.from({ length: 6 }, (_, i) => makeStage(`s${i}`, 49.0 + i * 0.05, 6.2));
+    const enseignants = [makeEnseignant('eA', 49.1, 6.2), makeEnseignant('eB', 49.1, 6.3)];
+    const pairs = stages.flatMap(s => [makePair(s.stageId, 'eA', 3, 5), makePair(s.stageId, 'eB', 10, 15)]);
+    const result = solveStageMatching(stages, enseignants, pairs, { chargeMinRatio: 0 });
+    expect(result.affectations).toHaveLength(6);
+    expect(result.stats.chargeParEnseignant['eA']).toBeLessThanOrEqual(4);
+  });
+});
+
+describe('Relecture - exclusions par classe', () => {
+  it('une exclusion de classe est appliquée, quelle que soit l\'écriture de la classe', () => {
+    const stages = [makeStage('s1', 49.2, 6.2, { eleveClasse: '3B' })];
+    const enseignants = [
+      makeEnseignant('eA', 49.21, 6.2, { exclusions: [{ type: 'classe', value: '3e B' }] }),
+      makeEnseignant('eB', 49.3, 6.2),
+    ];
+    const pairs = [makePair('s1', 'eA', 1, 2), makePair('s1', 'eB', 10, 15)];
+    const result = solveStageMatching(stages, enseignants, pairs, { chargeMinRatio: 0 });
+    expect(result.affectations[0].enseignantId).toBe('eB');
+  });
+
+  it('un type d\'exclusion inconnu est ignoré au lieu de devenir une exclusion de classe', () => {
+    const ens = toEnseignantGeoInfo({
+      id: 'e1', nom: 'N', prenom: 'P',
+      stageExclusions: [{ type: ' Classe ', value: '3A' }, { type: 'quartier', value: 'Borny' }],
+    });
+    expect(ens.exclusions).toEqual([{ type: 'classe', value: '3A', reason: undefined }]);
+  });
+});
+
+describe('Relecture - détour à partir de trajets de même source', () => {
+  it('si un trajet depuis le collège est estimé, les trois branches du détour le sont', () => {
+    const geo = { lat: 49.25, lon: 6.2 };
+    const home = { lat: 49.2, lon: 6.1375 };
+    const stage = makeStage('s1', geo.lat, geo.lon, {
+      collegeRoute: { ...estimateRoute(COLLEGE, geo), estimated: true },
+    });
+    const ens = makeEnseignant('e1', home.lat, home.lon, { collegeRoute: { distanceKm: 6, durationMin: 9 } });
+    // Trajet domicile → stage routier, bien plus long que l'estimation
+    const result = solveStageMatching([stage], [ens], [makePair('s1', 'e1', 30, 40)], {
+      collegeGeo: COLLEGE, chargeMinRatio: 0, dureeMaxMin: 60, distanceMaxKm: 50,
+    });
+    const attendu = Math.max(0,
+      estimateRoute(COLLEGE, geo).durationMin + estimateRoute(home, geo).durationMin - estimateRoute(COLLEGE, home).durationMin);
+    expect(result.affectations[0].detourMin).toBeCloseTo(attendu, 1);
   });
 });

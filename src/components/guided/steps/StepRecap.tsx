@@ -306,6 +306,14 @@ export function StepRecap({ onBack }: StepRecapProps) {
           },
         });
 
+        const trajetsEstimes = collegeRoutes.estimated + routeResult.errors;
+        if (trajetsEstimes > 0) {
+          setAlertes(prev => [
+            ...prev,
+            `${trajetsEstimes} trajet(s) n'ont pas pu être calculés par la route et ont été estimés à vol d'oiseau : les détours correspondants sont approximatifs.`,
+          ]);
+        }
+
         // === Phase 3: Run the solver ===
         setProgressMessage('Optimisation des affectations...');
         setProgressPercent(90);
