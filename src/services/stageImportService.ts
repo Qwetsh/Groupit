@@ -1,6 +1,9 @@
 // ============================================================
-// STAGE IMPORT SERVICE - Version améliorée
-// Matching souple avec support CSV/XLSX
+// STAGE IMPORT SERVICE
+// Lecture d'un tableau de stages (CSV/XLSX, mise en page libre) et
+// rattachement de chaque ligne à un élève connu.
+// La mise en page est reconnue par stageSheetReader ; ce module lit le
+// fichier, retrouve les élèves et prépare l'enregistrement.
 // ============================================================
 
 import Papa from 'papaparse';
@@ -8,6 +11,16 @@ import { loadXlsx } from '../lazyModules';
 import type { Eleve, Stage } from '../domain/models';
 import { detectEncoding, decodeBuffer } from '../infrastructure/import';
 import { parseAddress, type ParsedAddress } from '../infrastructure/geo/addressParser';
+import {
+  readStageWorkbook,
+  classeKey,
+  type SheetGrid,
+  type MergeRange,
+  type ColumnAssignment,
+  type WorkbookLayout,
+} from './stageSheetReader';
+
+export type { WorkbookLayout, ColumnAssignment } from './stageSheetReader';
 
 // ============================================================
 // TYPES
@@ -19,13 +32,20 @@ export interface StageImportRow {
   classe?: string;
   entreprise?: string;
   adresse?: string;
+  codePostal?: string;
+  ville?: string;
   telephone?: string;
   tuteur?: string;
   tuteurEmail?: string;
   dateDebut?: string;
   dateFin?: string;
+  secteur?: string;
+  notes?: string;
   // Champ optionnel si nom complet dans une seule colonne
   nomComplet?: string;
+  /** Feuille et ligne d'origine, pour les messages. */
+  sourceSheet?: string;
+  sourceLine?: number;
 }
 
 export interface MatchedStageRow extends StageImportRow {
@@ -63,6 +83,8 @@ export interface StageImportResult {
   ambiguous: AmbiguousStageRow[];
   unmatched: UnmatchedStageRow[];
   errors: StageImportError[];
+  /** Ce qui a été compris du fichier : feuilles, en-têtes, colonnes. */
+  layout: WorkbookLayout;
   stats: {
     total: number;
     matched: number;
@@ -77,6 +99,11 @@ export interface StageImportError {
   message: string;
 }
 
+export interface StageImportOptions {
+  /** Attribution manuelle des colonnes, clé `${feuille}::${indexColonne}`. */
+  columnOverrides?: Readonly<Record<string, ColumnAssignment>>;
+}
+
 // ============================================================
 // NORMALISATION FORTE
 // ============================================================
@@ -85,7 +112,6 @@ export interface StageImportError {
  * Normalise un token de nom/prénom pour comparaison.
  * - trim + lowercase
  * - supprime accents (NFD + diacritics)
- * - remplace apostrophes typographiques par '
  * - supprime apostrophes
  * - remplace tirets et multiples espaces par espace unique
  * - supprime ponctuation
@@ -96,56 +122,33 @@ export function normalizePersonToken(str: string): string {
   return str
     .trim()
     .toLowerCase()
-    // Normalisation Unicode NFD pour séparer les diacritiques
     .normalize('NFD')
-    // Supprimer les diacritiques (accents)
-    .replace(/[\u0300-\u036f]/g, '')
-    // Remplacer apostrophes typographiques par apostrophe simple
-    .replace(/[''`ʼ]/g, "'")
-    // Supprimer les apostrophes (O'Neill -> oneill)
-    .replace(/'/g, '')
-    // Remplacer tirets par espaces
+    .replace(/[̀-ͯ]/g, '')
+    .replace(/['‘’`ʼ]/g, '')
     .replace(/[-–—]/g, ' ')
-    // Supprimer ponctuation autre
     .replace(/[.,;:!?()[\]{}]/g, '')
-    // Réduire espaces multiples en un seul
     .replace(/\s+/g, ' ')
     .trim();
 }
 
-/**
- * Calcule la similarité de Levenshtein entre deux chaînes (0-1)
- */
+/** Calcule la similarité de Levenshtein entre deux chaînes (0-1). */
 function levenshteinSimilarity(a: string, b: string): number {
   if (a === b) return 1;
   if (!a || !b) return 0;
 
   const matrix: number[][] = [];
-
-  for (let i = 0; i <= b.length; i++) {
-    matrix[i] = [i];
-  }
-  for (let j = 0; j <= a.length; j++) {
-    matrix[0][j] = j;
-  }
+  for (let i = 0; i <= b.length; i++) matrix[i] = [i];
+  for (let j = 0; j <= a.length; j++) matrix[0][j] = j;
 
   for (let i = 1; i <= b.length; i++) {
     for (let j = 1; j <= a.length; j++) {
-      if (b[i - 1] === a[j - 1]) {
-        matrix[i][j] = matrix[i - 1][j - 1];
-      } else {
-        matrix[i][j] = Math.min(
-          matrix[i - 1][j - 1] + 1, // substitution
-          matrix[i][j - 1] + 1,     // insertion
-          matrix[i - 1][j] + 1      // deletion
-        );
-      }
+      matrix[i][j] = b[i - 1] === a[j - 1]
+        ? matrix[i - 1][j - 1]
+        : Math.min(matrix[i - 1][j - 1] + 1, matrix[i][j - 1] + 1, matrix[i - 1][j] + 1);
     }
   }
 
-  const distance = matrix[b.length][a.length];
-  const maxLen = Math.max(a.length, b.length);
-  return 1 - distance / maxLen;
+  return 1 - matrix[b.length][a.length] / Math.max(a.length, b.length);
 }
 
 // ============================================================
@@ -153,83 +156,46 @@ function levenshteinSimilarity(a: string, b: string): number {
 // ============================================================
 
 interface EleveIndex {
-  // Index principal: nom|prenom -> élèves
+  /** nom|prénom normalisés → élèves */
   byNomPrenom: Map<string, Eleve[]>;
-  // Index avec classe: nom|prenom|classe -> élève
+  /** nom|prénom|classe → élève */
   byNomPrenomClasse: Map<string, Eleve>;
-  // Index inversé: prenom|nom -> élèves
-  byPrenomNom: Map<string, Eleve[]>;
-  // Index nom complet normalisé: "nomprenom" sans séparateur
+  /** nom seul → élèves */
+  byNom: Map<string, Eleve[]>;
+  /** nom et prénom collés sans espace, dans les deux ordres → élèves */
   byFullNameCompact: Map<string, Eleve[]>;
-  // Liste pour recherche approximative
   allEleves: Eleve[];
-  // Tokens pour recherche approximative
-  allTokens: Map<string, Set<Eleve>>;
 }
 
-/**
- * Construit l'index des élèves pour recherche rapide O(1)
- */
+function pushTo<K>(map: Map<K, Eleve[]>, key: K, eleve: Eleve): void {
+  const list = map.get(key);
+  if (list) {
+    if (!list.includes(eleve)) list.push(eleve);
+  } else {
+    map.set(key, [eleve]);
+  }
+}
+
+/** Construit l'index des élèves pour recherche rapide O(1). */
 export function buildEleveIndex(eleves: Eleve[]): EleveIndex {
   const index: EleveIndex = {
     byNomPrenom: new Map(),
     byNomPrenomClasse: new Map(),
-    byPrenomNom: new Map(),
+    byNom: new Map(),
     byFullNameCompact: new Map(),
     allEleves: eleves,
-    allTokens: new Map(),
   };
 
   for (const eleve of eleves) {
     const nomNorm = normalizePersonToken(eleve.nom);
     const prenomNorm = normalizePersonToken(eleve.prenom || '');
-    const classeNorm = normalizePersonToken(eleve.classe || '');
+    const classe = classeKey(eleve.classe || '');
 
-    // Index nom|prénom
-    const keyNomPrenom = `${nomNorm}|${prenomNorm}`;
-    if (!index.byNomPrenom.has(keyNomPrenom)) {
-      index.byNomPrenom.set(keyNomPrenom, []);
-    }
-    index.byNomPrenom.get(keyNomPrenom)!.push(eleve);
-
-    // Index nom|prénom|classe
-    if (classeNorm) {
-      const keyFull = `${nomNorm}|${prenomNorm}|${classeNorm}`;
-      index.byNomPrenomClasse.set(keyFull, eleve);
-    }
-
-    // Index prénom|nom (inversé)
-    const keyInverse = `${prenomNorm}|${nomNorm}`;
-    if (!index.byPrenomNom.has(keyInverse)) {
-      index.byPrenomNom.set(keyInverse, []);
-    }
-    index.byPrenomNom.get(keyInverse)!.push(eleve);
-
-    // Index nom complet compact (sans séparateur)
-    const fullCompact = `${nomNorm}${prenomNorm}`;
-    if (!index.byFullNameCompact.has(fullCompact)) {
-      index.byFullNameCompact.set(fullCompact, []);
-    }
-    index.byFullNameCompact.get(fullCompact)!.push(eleve);
-
-    // Index inverse: compact prenom+nom
-    const fullCompactInverse = `${prenomNorm}${nomNorm}`;
-    if (fullCompactInverse !== fullCompact) {
-      if (!index.byFullNameCompact.has(fullCompactInverse)) {
-        index.byFullNameCompact.set(fullCompactInverse, []);
-      }
-      index.byFullNameCompact.get(fullCompactInverse)!.push(eleve);
-    }
-
-    // Index par tokens individuels pour recherche approximative
-    for (const token of [nomNorm, prenomNorm]) {
-      if (token) {
-        if (!index.allTokens.has(token)) {
-          index.allTokens.set(token, new Set());
-        }
-        index.allTokens.get(token)!.add(eleve);
-      }
-    }
+    pushTo(index.byNomPrenom, `${nomNorm}|${prenomNorm}`, eleve);
+    if (classe) index.byNomPrenomClasse.set(`${nomNorm}|${prenomNorm}|${classe}`, eleve);
+    if (nomNorm) pushTo(index.byNom, nomNorm, eleve);
+    pushTo(index.byFullNameCompact, `${nomNorm}${prenomNorm}`.replace(/ /g, ''), eleve);
+    pushTo(index.byFullNameCompact, `${prenomNorm}${nomNorm}`.replace(/ /g, ''), eleve);
   }
 
   return index;
@@ -245,415 +211,250 @@ interface MatchCandidate {
   method: MatchMethod;
 }
 
+interface MatchOutcome {
+  match: MatchCandidate | null;
+  ambiguous: MatchCandidate[];
+  reason: string;
+}
+
 /**
- * Trouve l'élève correspondant avec stratégie multi-étapes
+ * Un seul candidat → trouvé ; plusieurs → la classe départage, sinon on
+ * demande à l'utilisateur ; aucun → null (étape suivante).
  */
-function findMatchingEleve(
-  row: StageImportRow,
-  index: EleveIndex
-): { match: MatchCandidate | null; ambiguous: MatchCandidate[]; reason: string } {
+function decide(
+  candidates: Eleve[],
+  classe: string,
+  score: number,
+  method: MatchMethod,
+  ambiguousReason: string
+): MatchOutcome | null {
+  if (candidates.length === 0) return null;
+  if (candidates.length === 1) {
+    return { match: { eleve: candidates[0], score, method }, ambiguous: [], reason: '' };
+  }
+  if (classe) {
+    const sameClasse = candidates.filter(e => classeKey(e.classe || '') === classe);
+    if (sameClasse.length === 1) {
+      return { match: { eleve: sameClasse[0], score: score - 0.05, method }, ambiguous: [], reason: '' };
+    }
+  }
+  return {
+    match: null,
+    ambiguous: candidates.map(eleve => ({ eleve, score: score - 0.1, method })),
+    reason: ambiguousReason,
+  };
+}
+
+/** Trouve l'élève correspondant avec stratégie multi-étapes. */
+function findMatchingEleve(row: StageImportRow, index: EleveIndex): MatchOutcome {
   const nomNorm = normalizePersonToken(row.nom);
   const prenomNorm = normalizePersonToken(row.prenom);
-  const classeNorm = row.classe ? normalizePersonToken(row.classe) : '';
-  const nomCompletNorm = row.nomComplet ? normalizePersonToken(row.nomComplet) : '';
+  const classe = row.classe ? classeKey(row.classe) : '';
+  const fullName =
+    normalizePersonToken(row.nomComplet || '') ||
+    (prenomNorm ? '' : nomNorm.includes(' ') ? nomNorm : '');
+  const label = row.nomComplet || `${row.prenom} ${row.nom}`.trim();
 
-  // ============================================================
-  // Étape 1: Match exact avec classe (score = 1.0)
-  // ============================================================
-  if (classeNorm) {
-    const keyFull = `${nomNorm}|${prenomNorm}|${classeNorm}`;
-    const exactMatch = index.byNomPrenomClasse.get(keyFull);
-    if (exactMatch) {
-      return {
-        match: { eleve: exactMatch, score: 1.0, method: 'exact_with_class' },
-        ambiguous: [],
-        reason: '',
-      };
+  if (nomNorm || prenomNorm) {
+    // Étape 1 : nom, prénom et classe identiques.
+    if (classe) {
+      const exact = index.byNomPrenomClasse.get(`${nomNorm}|${prenomNorm}|${classe}`);
+      if (exact) return { match: { eleve: exact, score: 1, method: 'exact_with_class' }, ambiguous: [], reason: '' };
     }
-  }
 
-  // ============================================================
-  // Étape 2: Match exact sans classe (score = 0.95)
-  // ============================================================
-  const keyNomPrenom = `${nomNorm}|${prenomNorm}`;
-  const candidatesExact = index.byNomPrenom.get(keyNomPrenom) || [];
+    // Étape 2 : nom et prénom identiques.
+    const exact = decide(
+      index.byNomPrenom.get(`${nomNorm}|${prenomNorm}`) ?? [],
+      classe, 0.95, 'exact_normalized',
+      `Plusieurs élèves « ${label} » : précisez la classe`
+    );
+    if (exact) return exact;
 
-  if (candidatesExact.length === 1) {
-    return {
-      match: { eleve: candidatesExact[0], score: 0.95, method: 'exact_normalized' },
-      ambiguous: [],
-      reason: '',
-    };
-  }
-
-  if (candidatesExact.length > 1) {
-    // Essayer de départager par classe
-    if (classeNorm) {
-      const byClasse = candidatesExact.find(
-        e => normalizePersonToken(e.classe || '') === classeNorm
+    // Étape 3 : nom et prénom inversés dans le fichier.
+    if (nomNorm && prenomNorm) {
+      const inverted = decide(
+        index.byNomPrenom.get(`${prenomNorm}|${nomNorm}`) ?? [],
+        classe, 0.85, 'inverted_order',
+        'Plusieurs élèves avec prénom et nom inversés'
       );
-      if (byClasse) {
-        return {
-          match: { eleve: byClasse, score: 0.9, method: 'exact_normalized' },
-          ambiguous: [],
-          reason: '',
-        };
+      if (inverted) return inverted;
+    }
+  }
+
+  // Étape 4 : nom complet dans une seule cellule, on essaie chaque découpage
+  // dans les deux sens (« DE SOUSA Maria Clara », « Maria Clara DE SOUSA »).
+  const tokens = (fullName || `${nomNorm} ${prenomNorm}`.trim()).split(' ').filter(Boolean);
+  if (tokens.length >= 2) {
+    const found: Eleve[] = [];
+    for (let i = 1; i < tokens.length; i++) {
+      const a = tokens.slice(0, i).join(' ');
+      const b = tokens.slice(i).join(' ');
+      for (const key of [`${a}|${b}`, `${b}|${a}`]) {
+        for (const eleve of index.byNomPrenom.get(key) ?? []) {
+          if (!found.includes(eleve)) found.push(eleve);
+        }
       }
     }
-    // Plusieurs candidats, retourner comme ambigu
-    return {
-      match: null,
-      ambiguous: candidatesExact.map(e => ({
-        eleve: e,
-        score: 0.85,
-        method: 'exact_normalized' as MatchMethod,
-      })),
-      reason: `Plusieurs élèves "${row.prenom} ${row.nom}" - précisez la classe`,
-    };
+    const split = decide(found, classe, 0.85, 'full_name_split', 'Plusieurs élèves correspondent au nom complet');
+    if (split) return split;
+
+    // Noms collés ou écrits avec ou sans tiret (« BALENGABWALYA »).
+    const compact = decide(
+      index.byFullNameCompact.get(tokens.join('')) ?? [],
+      classe, 0.8, 'full_name_split', 'Plusieurs élèves correspondent au nom complet'
+    );
+    if (compact) return compact;
   }
 
-  // ============================================================
-  // Étape 3: Match ordre inversé (prénom/nom) (score = 0.85)
-  // ============================================================
-  const keyInverse = `${prenomNorm}|${nomNorm}`;
-  const candidatesInverse = index.byPrenomNom.get(keyInverse) || [];
-
-  if (candidatesInverse.length === 1) {
-    return {
-      match: { eleve: candidatesInverse[0], score: 0.85, method: 'inverted_order' },
-      ambiguous: [],
-      reason: '',
-    };
+  // Étape 4 bis : seul le nom de famille est donné.
+  if (nomNorm && !prenomNorm && !fullName) {
+    const byNom = decide(
+      index.byNom.get(nomNorm) ?? [],
+      classe, 0.8, 'exact_normalized',
+      `Plusieurs élèves s’appellent « ${row.nom} » : choisissez le bon`
+    );
+    if (byNom) {
+      // Un nom seul ne suffit pas à être sûr : on fait toujours confirmer.
+      if (byNom.match) return { match: null, ambiguous: [byNom.match], reason: 'Prénom absent du fichier : confirmez l’élève' };
+      return byNom;
+    }
   }
 
-  if (candidatesInverse.length > 1) {
-    if (classeNorm) {
-      const byClasse = candidatesInverse.find(
-        e => normalizePersonToken(e.classe || '') === classeNorm
+  // Étape 5 : correspondance approximative (fautes de frappe), prudente.
+  const SIMILARITY_THRESHOLD = 0.88;
+  const searchKey = tokens.join(' ');
+  const approximate: MatchCandidate[] = [];
+  if (searchKey) {
+    for (const eleve of index.allEleves) {
+      const n = normalizePersonToken(eleve.nom);
+      const p = normalizePersonToken(eleve.prenom || '');
+      const similarity = Math.max(
+        levenshteinSimilarity(searchKey, `${n} ${p}`),
+        levenshteinSimilarity(searchKey, `${p} ${n}`)
       );
-      if (byClasse) {
-        return {
-          match: { eleve: byClasse, score: 0.8, method: 'inverted_order' },
-          ambiguous: [],
-          reason: '',
-        };
-      }
-    }
-    return {
-      match: null,
-      ambiguous: candidatesInverse.map(e => ({
-        eleve: e,
-        score: 0.75,
-        method: 'inverted_order' as MatchMethod,
-      })),
-      reason: `Plusieurs élèves avec prénom/nom inversés`,
-    };
-  }
-
-  // ============================================================
-  // Étape 4: Nom complet dans une seule cellule
-  // ============================================================
-  // Si nomComplet est fourni, ou si row.nom contient un espace (tout dans une colonne)
-  const fullName = nomCompletNorm || (row.nom.includes(' ') ? normalizePersonToken(row.nom) : '');
-
-  if (fullName) {
-    // Essayer différentes stratégies de split
-    const tokens = fullName.split(' ').filter(t => t.length > 0);
-
-    if (tokens.length >= 2) {
-      // Stratégie A: dernier token = nom, reste = prénom
-      const lastAsNom = tokens[tokens.length - 1];
-      const restAsPrenom = tokens.slice(0, -1).join('');
-
-      const keyA = `${lastAsNom}|${restAsPrenom}`;
-      const candidatesA = index.byNomPrenom.get(keyA) || [];
-
-      if (candidatesA.length === 1) {
-        return {
-          match: { eleve: candidatesA[0], score: 0.8, method: 'full_name_split' },
-          ambiguous: [],
-          reason: '',
-        };
-      }
-
-      // Stratégie B: premier token = nom, reste = prénom
-      const firstAsNom = tokens[0];
-      const restAsPrenom2 = tokens.slice(1).join('');
-
-      const keyB = `${firstAsNom}|${restAsPrenom2}`;
-      const candidatesB = index.byNomPrenom.get(keyB) || [];
-
-      if (candidatesB.length === 1) {
-        return {
-          match: { eleve: candidatesB[0], score: 0.8, method: 'full_name_split' },
-          ambiguous: [],
-          reason: '',
-        };
-      }
-
-      // Stratégie C: nom complet compact
-      const compact = tokens.join('');
-      const candidatesCompact = index.byFullNameCompact.get(compact) || [];
-
-      if (candidatesCompact.length === 1) {
-        return {
-          match: { eleve: candidatesCompact[0], score: 0.75, method: 'full_name_split' },
-          ambiguous: [],
-          reason: '',
-        };
-      }
-
-      if (candidatesCompact.length > 1) {
-        return {
-          match: null,
-          ambiguous: candidatesCompact.map(e => ({
-            eleve: e,
-            score: 0.7,
-            method: 'full_name_split' as MatchMethod,
-          })),
-          reason: `Plusieurs élèves correspondent au nom complet`,
-        };
-      }
+      if (similarity >= SIMILARITY_THRESHOLD) approximate.push({ eleve, score: similarity, method: 'approximate' });
     }
   }
+  approximate.sort((a, b) => b.score - a.score);
 
-  // ============================================================
-  // Étape 5: Matching approximatif (Levenshtein) - SAFE
-  // ============================================================
-  const SIMILARITY_THRESHOLD = 0.88; // Seuil élevé pour éviter les faux positifs
-  const approximateCandidates: MatchCandidate[] = [];
-
-  const searchKey = `${nomNorm} ${prenomNorm}`;
-
-  for (const eleve of index.allEleves) {
-    const eleveKey = `${normalizePersonToken(eleve.nom)} ${normalizePersonToken(eleve.prenom || '')}`;
-    const similarity = levenshteinSimilarity(searchKey, eleveKey);
-
-    if (similarity >= SIMILARITY_THRESHOLD) {
-      approximateCandidates.push({
-        eleve,
-        score: similarity,
-        method: 'approximate',
-      });
+  if (approximate.length === 1 && approximate[0].score >= 0.92) {
+    return { match: approximate[0], ambiguous: [], reason: '' };
+  }
+  if (approximate.length > 0) {
+    const bestScore = approximate[0].score;
+    const close = approximate.filter(c => bestScore - c.score < 0.05);
+    if (close.length === 1 && close[0].score >= 0.9) {
+      return { match: close[0], ambiguous: [], reason: '' };
     }
-
-    // Essayer aussi avec l'ordre inversé
-    const eleveKeyInverse = `${normalizePersonToken(eleve.prenom || '')} ${normalizePersonToken(eleve.nom)}`;
-    const similarityInverse = levenshteinSimilarity(searchKey, eleveKeyInverse);
-
-    if (similarityInverse >= SIMILARITY_THRESHOLD && similarityInverse > similarity) {
-      // Ne pas dupliquer si déjà ajouté
-      const existing = approximateCandidates.find(c => c.eleve.id === eleve.id);
-      if (!existing) {
-        approximateCandidates.push({
-          eleve,
-          score: similarityInverse,
-          method: 'approximate',
-        });
-      } else if (similarityInverse > existing.score) {
-        existing.score = similarityInverse;
-      }
-    }
+    return { match: null, ambiguous: close.slice(0, 5), reason: 'Correspondances approximatives trouvées' };
   }
 
-  // Trier par score décroissant
-  approximateCandidates.sort((a, b) => b.score - a.score);
-
-  // Si un seul candidat avec score très élevé (>= 0.92), on l'accepte
-  if (approximateCandidates.length === 1 && approximateCandidates[0].score >= 0.92) {
-    return {
-      match: approximateCandidates[0],
-      ambiguous: [],
-      reason: '',
-    };
-  }
-
-  // Si plusieurs candidats proches, retourner comme ambigu
-  if (approximateCandidates.length > 0) {
-    // Prendre les candidats dont le score est proche du meilleur (écart < 0.05)
-    const bestScore = approximateCandidates[0].score;
-    const closeCandidates = approximateCandidates.filter(c => bestScore - c.score < 0.05);
-
-    if (closeCandidates.length === 1 && closeCandidates[0].score >= 0.90) {
-      return {
-        match: closeCandidates[0],
-        ambiguous: [],
-        reason: '',
-      };
-    }
-
-    return {
-      match: null,
-      ambiguous: closeCandidates.slice(0, 5), // Max 5 suggestions
-      reason: `Correspondances approximatives trouvées`,
-    };
-  }
-
-  // ============================================================
-  // Aucun match trouvé
-  // ============================================================
   return {
     match: null,
     ambiguous: [],
-    reason: `Élève non trouvé: "${row.prenom} ${row.nom}"${row.classe ? ` (${row.classe})` : ''}`,
+    reason: `Élève non trouvé : « ${label} »${row.classe ? ` (${row.classe})` : ''}`,
   };
 }
 
 // ============================================================
-// HEADER MAPPING - ENRICHI
+// LECTURE DU FICHIER
 // ============================================================
 
-const HEADER_ALIASES: Record<string, string[]> = {
-  nom: [
-    'nom', 'name', 'nom_eleve', 'nom elève', 'nomeleve', 'last_name', 'lastname',
-    'nom de famille', 'family_name', 'surname', 'nom_famille', 'nom élève',
-    'élève', 'eleve', 'student', 'nom etudiant', 'nom_etudiant',
-  ],
-  prenom: [
-    'prenom', 'prénom', 'firstname', 'first_name', 'prenom_eleve', 'prénom élève',
-    'given_name', 'prénoms', 'prenoms', 'prénom élève', 'prenom eleve',
-  ],
-  nomComplet: [
-    'nom complet', 'nomcomplet', 'nom_complet', 'full_name', 'fullname',
-    'nom et prenom', 'nom et prénom', 'eleve', 'élève', 'student_name',
-    'nom prénom', 'nom prenom', 'identite', 'identité',
-  ],
-  classe: [
-    'classe', 'class', 'niveau', 'division', 'groupe', 'grade', 'section',
-    'classe_eleve', 'classe eleve', 'group', 'level',
-  ],
-  entreprise: [
-    'entreprise', 'societe', 'société', 'company', 'nom_entreprise', 'nomentreprise',
-    'employeur', 'organization', 'organisation', 'raison_sociale', 'raison sociale',
-    'nom entreprise', 'structure', 'etablissement', 'établissement',
-  ],
-  adresse: [
-    'adresse', 'address', 'adresse_stage', 'adressestage', 'lieu', 'lieu_stage',
-    'adresse entreprise', 'adresse_entreprise', 'location', 'localisation',
-    'adresse du stage', 'lieu du stage', 'adresse complete', 'adresse_complete',
-  ],
-  telephone: [
-    'telephone', 'téléphone', 'tel', 'phone', 'tel_entreprise', 'telephone_entreprise',
-    'tel entreprise', 'téléphone entreprise', 'contact_tel', 'num_tel', 'numero',
-    'numéro', 'phone_number', 'mobile', 'portable', 'fixe',
-  ],
-  tuteur: [
-    'tuteur', 'responsable', 'maitre_stage', 'maitre de stage', 'contact',
-    'maître de stage', 'tuteur_nom', 'nom_tuteur', 'supervisor', 'encadrant',
-    'responsable stage', 'nom du tuteur', 'maitre stage', 'tuteur entreprise',
-  ],
-  tuteurEmail: [
-    'tuteur_email', 'email_tuteur', 'email_entreprise', 'email', 'mail',
-    'courriel', 'e-mail', 'adresse_email', 'email tuteur', 'mail tuteur',
-    'email_contact', 'contact_email',
-  ],
-  dateDebut: [
-    'date_debut', 'datedebut', 'debut', 'start_date', 'date début', 'start',
-    'date de début', 'beginning', 'commencement', 'from', 'du',
-  ],
-  dateFin: [
-    'date_fin', 'datefin', 'fin', 'end_date', 'date fin', 'end',
-    'date de fin', 'ending', 'to', 'au', 'jusquau', "jusqu'au",
-  ],
-};
-
-// ============================================================
-// PARSING FUNCTIONS
-// ============================================================
-
-/**
- * Détecte si le fichier est Excel ou CSV
- */
 function isExcelFile(file: File): boolean {
   const ext = file.name.toLowerCase().split('.').pop();
   return ext === 'xlsx' || ext === 'xls' || ext === 'xlsm';
 }
 
+type XlsxModule = Awaited<ReturnType<typeof loadXlsx>>;
+type XlsxSheet = Record<string, unknown> & { '!merges'?: MergeRange[] };
+interface XlsxCell { t?: string; v?: unknown; w?: string; z?: string | number }
+
+const pad2 = (n: number) => String(n).padStart(2, '0');
+
+/** Texte d'une cellule tel qu'on le lit à l'écran ; dates au format français. */
+function cellText(XLSX: XlsxModule, c: XlsxCell | undefined): string {
+  if (!c || c.v == null) return '';
+  if (c.t === 'n' && typeof c.v === 'number' && c.z != null && XLSX.SSF.is_date(c.z)) {
+    const d = XLSX.SSF.parse_date_code(c.v);
+    if (d) return `${pad2(d.d)}/${pad2(d.m)}/${d.y}`;
+  }
+  if (c.t === 'd' && c.v instanceof Date) {
+    return `${pad2(c.v.getDate())}/${pad2(c.v.getMonth() + 1)}/${c.v.getFullYear()}`;
+  }
+  return sanitizeValue(c.w ?? c.v);
+}
+
 /**
- * Parse un fichier Excel et retourne les lignes brutes
+ * Feuille → grille de texte. On parcourt les cellules réellement présentes
+ * (une mise en forme appliquée à des colonnes entières ne coûte rien).
  */
-async function parseExcelFile(file: File): Promise<{ rows: Record<string, string>[]; headers: string[] }> {
+function sheetToGrid(XLSX: XlsxModule, name: string, ws: XlsxSheet): SheetGrid {
+  // Les positions restent celles du tableur (A1 = [0][0]) : les numéros de
+  // ligne et lettres de colonne affichés correspondent à ce que voit l'utilisateur.
+  const rows: string[][] = [];
+  for (const address of Object.keys(ws)) {
+    if (address.startsWith('!')) continue;
+    const text = cellText(XLSX, ws[address] as XlsxCell);
+    if (!text) continue;
+    const { r, c } = XLSX.utils.decode_cell(address);
+    (rows[r] ??= [])[c] = text;
+  }
+  for (let r = 0; r < rows.length; r++) {
+    const row = (rows[r] ??= []);
+    for (let c = 0; c < row.length; c++) row[c] ??= '';
+  }
+  return { name, rows, merges: ws['!merges'] ?? [] };
+}
+
+async function readExcelGrids(file: File): Promise<SheetGrid[]> {
   const XLSX = await loadXlsx();
   const buffer = await file.arrayBuffer();
-  const workbook = XLSX.read(buffer, { type: 'array' });
-
-  // Prendre la première feuille
-  const firstSheetName = workbook.SheetNames[0];
-  const worksheet = workbook.Sheets[firstSheetName];
-
-  // Convertir en JSON
-  const jsonData = XLSX.utils.sheet_to_json<Record<string, unknown>>(worksheet, {
-    raw: false,
-    defval: '',
-  });
-
-  // Extraire les headers et normaliser les valeurs
-  const headers: string[] = [];
-  if (jsonData.length > 0) {
-    Object.keys(jsonData[0]).forEach(key => {
-      headers.push(String(key).trim());
-    });
-  }
-
-  const rows = jsonData.map(row => {
-    const normalizedRow: Record<string, string> = {};
-    for (const [key, value] of Object.entries(row)) {
-      normalizedRow[String(key).trim()] = sanitizeValue(value);
-    }
-    return normalizedRow;
-  });
-
-  return { rows, headers };
+  const workbook = XLSX.read(buffer, { type: 'array', cellNF: true });
+  return workbook.SheetNames.map(name => sheetToGrid(XLSX, name, workbook.Sheets[name] as XlsxSheet));
 }
 
-/**
- * Parse un fichier CSV et retourne les lignes brutes
- */
-async function parseCsvFile(file: File): Promise<{ rows: Record<string, string>[]; headers: string[]; errors: StageImportError[] }> {
+async function readCsvGrid(file: File): Promise<{ grid: SheetGrid; errors: StageImportError[] }> {
   const buffer = await file.arrayBuffer();
-  const encoding = detectEncoding(buffer);
-  const content = decodeBuffer(buffer, encoding);
-  const normalizedContent = normalizeContent(content);
-  const separator = detectSeparator(normalizedContent);
-
-  const parsed = Papa.parse<Record<string, string>>(normalizedContent, {
-    header: true,
-    delimiter: separator,
+  const content = normalizeContent(decodeBuffer(buffer, detectEncoding(buffer)));
+  const parsed = Papa.parse<string[]>(content, {
+    header: false,
+    delimiter: detectSeparator(content),
     dynamicTyping: false,
-    skipEmptyLines: 'greedy',
-    transformHeader: header => (header ?? '').trim(),
+    skipEmptyLines: false,
     transform: value => sanitizeValue(value),
   });
+  const errors: StageImportError[] = parsed.errors
+    .filter(e => e.code !== 'TooFewFields' && e.code !== 'TooManyFields')
+    .map(error => ({
+      line: typeof error.row === 'number' ? error.row + 1 : 0,
+      message: `Erreur de lecture : ${error.message}`,
+    }));
+  const name = file.name.replace(/\.[^.]+$/, '');
+  return { grid: { name, rows: parsed.data, merges: [] }, errors };
+}
 
-  const errors: StageImportError[] = parsed.errors.map(error => ({
-    line: typeof error.row === 'number' ? error.row + 2 : 0,
-    message: `Erreur de parsing: ${error.message}`,
-  }));
-
-  return {
-    rows: parsed.data,
-    headers: parsed.meta.fields ?? [],
-    errors,
-  };
+function emptyLayout(): WorkbookLayout {
+  return { sheets: [], duplicatesMerged: 0, warnings: [] };
 }
 
 /**
- * Parse un fichier CSV/Excel et retourne les lignes brutes
+ * Lit un fichier CSV/Excel de mise en page libre et renvoie une ligne par élève.
+ * `eleves` aide à repérer la colonne des noms quand elle n'a pas de titre.
  */
-export async function parseStageFile(file: File): Promise<{ rows: StageImportRow[]; errors: StageImportError[] }> {
+export async function parseStageFile(
+  file: File,
+  eleves: Eleve[] = [],
+  options: StageImportOptions = {}
+): Promise<{ rows: StageImportRow[]; errors: StageImportError[]; layout: WorkbookLayout }> {
   const errors: StageImportError[] = [];
-  let rawRows: Record<string, string>[] = [];
-  let headers: string[] = [];
+  let grids: SheetGrid[];
 
   try {
     if (isExcelFile(file)) {
-      const result = await parseExcelFile(file);
-      rawRows = result.rows;
-      headers = result.headers;
+      grids = await readExcelGrids(file);
     } else {
-      const result = await parseCsvFile(file);
-      rawRows = result.rows;
-      headers = result.headers;
+      const result = await readCsvGrid(file);
+      grids = [result.grid];
       errors.push(...result.errors);
     }
   } catch (error) {
@@ -661,71 +462,24 @@ export async function parseStageFile(file: File): Promise<{ rows: StageImportRow
       line: 0,
       message: `Erreur lecture fichier: ${error instanceof Error ? error.message : 'Erreur inconnue'}`,
     });
-    return { rows: [], errors };
+    return { rows: [], errors, layout: emptyLayout() };
   }
 
-  const headerMap = buildHeaderMap(headers);
+  const read = readStageWorkbook(grids, { eleves, columnOverrides: options.columnOverrides });
+  errors.push(...read.errors.map(e => ({ line: e.line, message: e.message })));
 
-  // Vérifier qu'on a au moins une façon d'identifier l'élève
-  const hasNomPrenom = headerMap.has('nom') && headerMap.has('prenom');
-  const hasNomComplet = headerMap.has('nomComplet');
-  const hasNomOnly = headerMap.has('nom') && !headerMap.has('prenom');
-
-  if (!hasNomPrenom && !hasNomComplet && !hasNomOnly) {
+  if (read.records.length === 0 && read.layout.sheets.every(s => !s.used)) {
     errors.push({
       line: 1,
-      message: 'Colonnes d\'identification élève non trouvées. Attendu: "nom" + "prénom", ou "nom complet"',
+      message: 'Aucun élève trouvé dans le fichier : indiquez quelle colonne contient les noms des élèves.',
     });
-    return { rows: [], errors };
   }
 
-  const rows: StageImportRow[] = [];
-
-  rawRows.forEach((rawRow, index) => {
-    const mapped = mapRow(rawRow, headerMap);
-
-    // Si on a un nom complet mais pas de nom/prénom séparés
-    if (!mapped.nom && !mapped.prenom && mapped.nomComplet) {
-      // Essayer de split le nom complet
-      const parts = mapped.nomComplet.trim().split(/\s+/);
-      if (parts.length >= 2) {
-        // Heuristique: dernier = nom, reste = prénom
-        mapped.nom = parts[parts.length - 1];
-        mapped.prenom = parts.slice(0, -1).join(' ');
-      } else if (parts.length === 1) {
-        mapped.nom = parts[0];
-        mapped.prenom = '';
-      }
-    }
-
-    // Si on a seulement nom avec espace dedans (tout dans une colonne)
-    if (mapped.nom && !mapped.prenom && mapped.nom.includes(' ')) {
-      mapped.nomComplet = mapped.nom;
-      const parts = mapped.nom.trim().split(/\s+/);
-      if (parts.length >= 2) {
-        mapped.nom = parts[parts.length - 1];
-        mapped.prenom = parts.slice(0, -1).join(' ');
-      }
-    }
-
-    // Validation minimale
-    if (!mapped.nom && !mapped.prenom && !mapped.nomComplet) {
-      errors.push({
-        line: index + 2,
-        message: `Ligne ${index + 2}: identification élève manquante (nom, prénom ou nom complet)`,
-      });
-      return;
-    }
-
-    rows.push(mapped);
-  });
-
-  return { rows, errors };
+  const rows: StageImportRow[] = read.records.map(record => ({ ...record }));
+  return { rows, errors, layout: read.layout };
 }
 
-/**
- * Match les lignes importées avec les élèves existants
- */
+/** Match les lignes importées avec les élèves existants. */
 export function matchStageRowsWithEleves(
   rows: StageImportRow[],
   eleves: Eleve[]
@@ -733,8 +487,6 @@ export function matchStageRowsWithEleves(
   const matched: MatchedStageRow[] = [];
   const ambiguous: AmbiguousStageRow[] = [];
   const unmatched: UnmatchedStageRow[] = [];
-
-  // Construire l'index des élèves
   const index = buildEleveIndex(eleves);
 
   for (const row of rows) {
@@ -751,13 +503,8 @@ export function matchStageRowsWithEleves(
         matchMethod: result.match.method,
       });
     } else if (result.ambiguous.length > 0) {
-      ambiguous.push({
-        ...row,
-        candidates: result.ambiguous,
-        reason: result.reason,
-      });
+      ambiguous.push({ ...row, candidates: result.ambiguous, reason: result.reason });
     } else {
-      // Générer des suggestions pour les non trouvés
       const suggestions = generateSuggestions(row, index);
       unmatched.push({
         ...row,
@@ -770,38 +517,31 @@ export function matchStageRowsWithEleves(
   return { matched, ambiguous, unmatched };
 }
 
-/**
- * Génère des suggestions pour un élève non trouvé
- */
+/** Génère des suggestions pour un élève non trouvé. */
 function generateSuggestions(row: StageImportRow, index: EleveIndex): string[] {
   const suggestions: string[] = [];
-  const nomNorm = normalizePersonToken(row.nom);
-  const prenomNorm = normalizePersonToken(row.prenom);
+  const tokens = new Set(
+    normalizePersonToken(row.nomComplet || `${row.nom} ${row.prenom}`).split(' ').filter(t => t.length > 1)
+  );
 
-  // Chercher des élèves avec le même nom
   for (const eleve of index.allEleves) {
-    if (normalizePersonToken(eleve.nom) === nomNorm) {
+    const words = normalizePersonToken(`${eleve.nom} ${eleve.prenom || ''}`).split(' ');
+    if (words.some(w => tokens.has(w))) {
       suggestions.push(`${eleve.prenom} ${eleve.nom} (${eleve.classe})`);
     }
-    // Ou même prénom
-    else if (normalizePersonToken(eleve.prenom || '') === prenomNorm) {
-      suggestions.push(`${eleve.prenom} ${eleve.nom} (${eleve.classe})`);
-    }
-
     if (suggestions.length >= 3) break;
   }
 
   return suggestions;
 }
 
-/**
- * Import complet : parse le fichier et match avec les élèves
- */
+/** Import complet : lit le fichier et retrouve les élèves. */
 export async function importStagesFromFile(
   file: File,
-  eleves: Eleve[]
+  eleves: Eleve[],
+  options: StageImportOptions = {}
 ): Promise<StageImportResult> {
-  const { rows, errors } = await parseStageFile(file);
+  const { rows, errors, layout } = await parseStageFile(file, eleves, options);
 
   if (rows.length === 0) {
     return {
@@ -809,6 +549,7 @@ export async function importStagesFromFile(
       ambiguous: [],
       unmatched: [],
       errors,
+      layout,
       stats: { total: 0, matched: 0, ambiguous: 0, unmatched: 0, errors: errors.length },
     };
   }
@@ -820,6 +561,7 @@ export async function importStagesFromFile(
     ambiguous,
     unmatched,
     errors,
+    layout,
     stats: {
       total: rows.length,
       matched: matched.length,
@@ -831,29 +573,41 @@ export async function importStagesFromFile(
 }
 
 /**
- * Convertit les lignes matchées en données Stage
+ * Convertit les lignes trouvées en données Stage. Seuls les champs présents
+ * dans le fichier sont transmis : réimporter un tableau qui n'a pas de
+ * colonne « tuteur » n'efface pas le tuteur déjà saisi.
  */
 export function convertMatchedRowsToStageData(
   matched: MatchedStageRow[]
 ): Array<{ eleveId: string } & Partial<Stage>> {
-  return matched.map(row => ({
-    eleveId: row.eleveId,
-    eleveNom: row.eleveNom,
-    elevePrenom: row.elevePrenom,
-    eleveClasse: row.eleveClasse,
-    nomEntreprise: row.entreprise,
-    adresse: row.adresse,
-    tuteurTel: row.telephone ? normalizePhone(row.telephone) : undefined,
-    tuteur: row.tuteur,
-    tuteurEmail: row.tuteurEmail,
-    dateDebut: row.dateDebut,
-    dateFin: row.dateFin,
-  }));
+  return matched.map(row => {
+    const data: { eleveId: string } & Partial<Stage> = {
+      eleveId: row.eleveId,
+      eleveNom: row.eleveNom,
+      elevePrenom: row.elevePrenom,
+      eleveClasse: row.eleveClasse,
+    };
+    const optional: Partial<Stage> = {
+      nomEntreprise: row.entreprise,
+      adresse: row.adresse,
+      codePostal: row.codePostal,
+      ville: row.ville,
+      tuteurTel: row.telephone ? normalizePhone(row.telephone) : undefined,
+      tuteur: row.tuteur,
+      tuteurEmail: row.tuteurEmail,
+      dateDebut: row.dateDebut,
+      dateFin: row.dateFin,
+      secteurActivite: row.secteur,
+      notes: row.notes,
+    };
+    for (const [key, value] of Object.entries(optional)) {
+      if (value !== undefined && value !== '') (data as Record<string, unknown>)[key] = value;
+    }
+    return data;
+  });
 }
 
-/**
- * Résout manuellement un cas ambigu en sélectionnant un candidat
- */
+/** Résout manuellement un cas ambigu en sélectionnant un candidat. */
 export function resolveAmbiguousMatch(
   ambiguous: AmbiguousStageRow,
   selectedEleveId: string
@@ -876,9 +630,6 @@ export function resolveAmbiguousMatch(
 // HELPER FUNCTIONS
 // ============================================================
 
-// Note: detectEncoding et decodeBuffer sont maintenant importés
-// depuis '../infrastructure/import' pour unification du code
-
 function normalizeContent(value: string): string {
   return value
     // eslint-disable-next-line no-control-regex -- retrait volontaire du BOM et des octets NUL des exports mal encodés
@@ -888,10 +639,10 @@ function normalizeContent(value: string): string {
 }
 
 function detectSeparator(content: string): string {
-  const firstLine = content.split('\n')[0] || '';
-  const semicolons = (firstLine.match(/;/g) || []).length;
-  const commas = (firstLine.match(/,/g) || []).length;
-  const tabs = (firstLine.match(/\t/g) || []).length;
+  const firstLines = content.split('\n').slice(0, 10).join('\n');
+  const semicolons = (firstLines.match(/;/g) || []).length;
+  const commas = (firstLines.match(/,/g) || []).length;
+  const tabs = (firstLines.match(/\t/g) || []).length;
 
   if (semicolons >= commas && semicolons >= tabs) return ';';
   if (tabs >= commas) return '\t';
@@ -906,54 +657,6 @@ function sanitizeValue(value: unknown): string {
     .replace(/\u00A0/g, ' ')
     .replace(/\r/g, '')
     .trim();
-}
-
-function buildHeaderMap(headers: string[]): Map<string, string> {
-  const map = new Map<string, string>();
-
-  for (const header of headers) {
-    const normalized = normalizeHeaderName(header);
-
-    for (const [field, aliases] of Object.entries(HEADER_ALIASES)) {
-      if (aliases.some(alias => normalizeHeaderName(alias) === normalized)) {
-        if (!map.has(field)) {
-          map.set(field, header);
-        }
-        break;
-      }
-    }
-  }
-
-  return map;
-}
-
-function normalizeHeaderName(header: string): string {
-  return header
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[^a-z0-9]/g, '');
-}
-
-function mapRow(row: Record<string, string>, headerMap: Map<string, string>): StageImportRow {
-  const get = (key: string) => {
-    const header = headerMap.get(key);
-    return header ? sanitizeValue(row[header]) : '';
-  };
-
-  return {
-    nom: get('nom'),
-    prenom: get('prenom'),
-    nomComplet: get('nomComplet') || undefined,
-    classe: get('classe') || undefined,
-    entreprise: get('entreprise') || undefined,
-    adresse: get('adresse') || undefined,
-    telephone: get('telephone') || undefined,
-    tuteur: get('tuteur') || undefined,
-    tuteurEmail: get('tuteurEmail') || undefined,
-    dateDebut: get('dateDebut') || undefined,
-    dateFin: get('dateFin') || undefined,
-  };
 }
 
 function normalizePhone(phone: string): string {

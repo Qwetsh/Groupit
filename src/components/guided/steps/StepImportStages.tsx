@@ -13,7 +13,10 @@ import {
   convertMatchedRowsToStageData,
   resolveAmbiguousMatch,
   type StageImportResult,
+  type ColumnAssignment,
 } from '../../../services/stageImportService';
+import { overrideKey } from '../../../services/stageSheetReader';
+import { StageImportLayoutPanel } from '../../import/StageImportLayoutPanel';
 import '../GuidedMode.css';
 
 interface StepImportStagesProps {
@@ -29,6 +32,8 @@ export function StepImportStages({ onNext, onBack }: StepImportStagesProps) {
   const bulkUpsertStagesForEleves = useStageStore(state => state.bulkUpsertStagesForEleves);
 
   const [importResult, setImportResult] = useState<StageImportResult | null>(null);
+  const [importFile, setImportFile] = useState<File | null>(null);
+  const [columnOverrides, setColumnOverrides] = useState<Record<string, ColumnAssignment>>({});
   const [dragActive, setDragActive] = useState(false);
   const [processing, setProcessing] = useState(false);
   const [importDone, setImportDone] = useState(false);
@@ -54,16 +59,15 @@ export function StepImportStages({ onNext, onBack }: StepImportStagesProps) {
 
   const canContinue = existingStages.length > 0 || importDone;
 
-  // Handle file
-  const handleFile = useCallback(async (file: File) => {
+  // Lecture du fichier (de nouveau à chaque correction de colonne)
+  const runImport = useCallback(async (file: File, overrides: Record<string, ColumnAssignment>) => {
     setProcessing(true);
-    setImportResult(null);
     setImportDone(false);
     setImportStats(null);
     setAmbiguousSelections({});
 
     try {
-      const result = await importStagesFromFile(file, eleves);
+      const result = await importStagesFromFile(file, eleves, { columnOverrides: overrides });
       setImportResult(result);
     } catch (error) {
       console.error('Erreur parsing stages:', error);
@@ -71,6 +75,20 @@ export function StepImportStages({ onNext, onBack }: StepImportStagesProps) {
       setProcessing(false);
     }
   }, [eleves]);
+
+  const handleFile = useCallback((file: File) => {
+    setImportResult(null);
+    setImportFile(file);
+    setColumnOverrides({});
+    void runImport(file, {});
+  }, [runImport]);
+
+  const handleColumnChange = useCallback((sheet: string, columnIndex: number, assignment: ColumnAssignment) => {
+    if (!importFile) return;
+    const next = { ...columnOverrides, [overrideKey(sheet, columnIndex)]: assignment };
+    setColumnOverrides(next);
+    void runImport(importFile, next);
+  }, [importFile, columnOverrides, runImport]);
 
   // Drag & Drop
   const handleDrag = useCallback((e: React.DragEvent) => {
@@ -165,6 +183,8 @@ export function StepImportStages({ onNext, onBack }: StepImportStagesProps) {
         <p className="step-subtitle">
           {stats.total} lignes lues. Vérifiez que chaque stage est rattaché au bon élève.
         </p>
+
+        <StageImportLayoutPanel layout={importResult.layout} onChangeColumn={handleColumnChange} busy={processing} />
 
         {/* Stats cards */}
         <div className="stage-matching-stats">

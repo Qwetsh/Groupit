@@ -17,4 +17,6 @@ export {
   type UnmatchedStageRow,
   type StageImportResult,
   type StageImportError,
+  type StageImportOptions,
+  type WorkbookLayout,
 } from './stageImportService';

@@ -17,7 +17,10 @@ import {
   type StageImportResult,
   type MatchedStageRow,
   type AddressQualityStats,
+  type ColumnAssignment,
 } from '../../services/stageImportService';
+import { overrideKey } from '../../services/stageSheetReader';
+import { StageImportLayoutPanel } from '../import/StageImportLayoutPanel';
 import { geocodeAddressWithFallback } from '../../infrastructure/geo/stageGeoWorkflow';
 import {
   Search,
@@ -70,7 +73,8 @@ function StageImportModal({ onClose, onImportComplete }: ImportModalProps) {
   const loadGlobalStages = useStageStore(state => state.loadGlobalStages);
   const addNotification = useUIStore(state => state.addNotification);
 
-  const [, setFile] = useState<File | null>(null);
+  const [file, setFile] = useState<File | null>(null);
+  const [columnOverrides, setColumnOverrides] = useState<Record<string, ColumnAssignment>>({});
   const [importing, setImporting] = useState(false);
   const [result, setResult] = useState<StageImportResult | null>(null);
   const [step, setStep] = useState<'select' | 'preview' | 'resolve' | 'geocoding' | 'done'>('select');
@@ -86,15 +90,11 @@ function StageImportModal({ onClose, onImportComplete }: ImportModalProps) {
     fermerAvecEchap: !importing && step !== 'geocoding',
   });
 
-  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const selectedFile = e.target.files?.[0];
-    if (!selectedFile) return;
-
-    setFile(selectedFile);
+  const runImport = async (selectedFile: File, overrides: Record<string, ColumnAssignment>) => {
     setImporting(true);
 
     try {
-      const importResult = await importStagesFromFile(selectedFile, eleves);
+      const importResult = await importStagesFromFile(selectedFile, eleves, { columnOverrides: overrides });
       setResult(importResult);
       setResolvedMatches([]);
       setAmbiguousSelections(new Map());
@@ -114,6 +114,22 @@ function StageImportModal({ onClose, onImportComplete }: ImportModalProps) {
     } finally {
       setImporting(false);
     }
+  };
+
+  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const selectedFile = e.target.files?.[0];
+    if (!selectedFile) return;
+    setFile(selectedFile);
+    setColumnOverrides({});
+    void runImport(selectedFile, {});
+  };
+
+  // Rôle d'une colonne corrigé à la main : on relit le fichier avec ce choix.
+  const handleColumnChange = (sheet: string, columnIndex: number, assignment: ColumnAssignment) => {
+    if (!file) return;
+    const next = { ...columnOverrides, [overrideKey(sheet, columnIndex)]: assignment };
+    setColumnOverrides(next);
+    void runImport(file, next);
   };
 
   // Handle selection of an ambiguous candidate
@@ -271,15 +287,15 @@ function StageImportModal({ onClose, onImportComplete }: ImportModalProps) {
               </div>
 
               <div className="import-help">
-                <h4>Format attendu :</h4>
+                <h4>Quel tableau ?</h4>
                 <p>
-                  <strong>Formats supportés :</strong> CSV, Excel (.xlsx, .xls)
+                  <strong>Formats :</strong> CSV, Excel (.xlsx, .xls), une ou plusieurs feuilles.
                 </p>
                 <p>
-                  <strong>Colonnes :</strong> <code>nom</code>, <code>prénom</code> (ou <code>nom complet</code>), <code>adresse</code>, <code>entreprise</code>, <code>téléphone</code>
+                  <strong>Mise en page libre :</strong> en-tête sur une ou plusieurs lignes, cellules fusionnées, classes en colonne, en intertitre ou une feuille par classe, « NOM Prénom » dans une seule colonne… Les colonnes sont reconnues à leur titre ou à leur contenu, et vous pourrez corriger avant d’importer.
                 </p>
                 <p>
-                  <strong>Matching intelligent :</strong> Les élèves sont retrouvés même avec des différences d'accents, casse, ou ordre nom/prénom.
+                  <strong>Élèves :</strong> retrouvés même avec des différences d’accents, de majuscules ou d’ordre nom/prénom.
                 </p>
               </div>
 
@@ -294,6 +310,8 @@ function StageImportModal({ onClose, onImportComplete }: ImportModalProps) {
 
           {step === 'preview' && result && (
             <div className="import-step preview">
+              <StageImportLayoutPanel layout={result.layout} onChangeColumn={handleColumnChange} busy={importing} />
+
               <div className="import-stats">
                 <div className="stat success">
                   <CheckCircle size={20} />
