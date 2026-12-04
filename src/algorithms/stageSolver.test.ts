@@ -3,7 +3,7 @@
 // ============================================================
 
 import { describe, it, expect } from 'vitest';
-import { solveStageMatching, toEnseignantGeoInfo } from './stageSolver';
+import { solveStageMatching, toEnseignantGeoInfo, findSharedStagePlaces } from './stageSolver';
 import { selectCandidateTeachers, selectCandidatePairs } from '../infrastructure/geo/stageGeoWorkflow';
 import { estimateRoute } from '../infrastructure/geo';
 import type {
@@ -832,10 +832,34 @@ describe('Relecture - minimum et lieux déjà partagés', () => {
     expect(result.stats.chargeParEnseignant['eC']).toBe(0);
   });
 
-  it('un lieu déjà partagé cède ce qu\'il faut pour que personne ne reste sans élève', () => {
+  it("un lieu déjà partagé n'accueille pas un enseignant de plus pour un minimum", () => {
     const result = solveStageMatching(stages, enseignants, pairs, { ...base, chargeMinRatio: 0.5 });
-    expect(result.stats.chargeParEnseignant['eC']).toBeGreaterThanOrEqual(1); // cible 3,3 → minimum 1
     expect(result.affectations).toHaveLength(10);
+    expect(new Set(result.affectations.map(a => a.enseignantId)).size).toBe(2);
+  });
+
+  it('un enseignant sous son minimum reprend une part entière, celui qui la cède se complète ailleurs', () => {
+    // Lieu L (3 élèves) près de eA et eB ; M et N au nord, près de eC.
+    const L = ['l1', 'l2', 'l3'].map(id => makeStage(id, 49.2, 6.2));
+    const M = makeStage('m1', 49.5, 6.2);
+    const N = makeStage('n1', 49.6, 6.2);
+    const ens = [
+      makeEnseignant('eA', 49.21, 6.2, { capacityMax: 7 }),
+      makeEnseignant('eB', 49.21, 6.21, { capacityMax: 7 }),
+      makeEnseignant('eC', 49.55, 6.2, { capacityMax: 7 }),
+    ];
+    const ps = [
+      ...L.flatMap(s => [makePair(s.stageId, 'eA', 1, 2), makePair(s.stageId, 'eB', 3, 6)]),
+      makePair('m1', 'eA', 30, 40), makePair('m1', 'eC', 5, 8),
+      makePair('n1', 'eC', 5, 8), makePair('n1', 'eA', 40, 44),
+    ];
+    // Cible 5/3 → minimum 1 chacun (ratio 0,6)
+    const result = solveStageMatching([...L, M, N], ens, ps, { poidsEquilibrage: 0, chargeMinRatio: 0.6 });
+    const charge = result.stats.chargeParEnseignant;
+    expect(charge['eA']).toBeGreaterThanOrEqual(1);
+    expect(charge['eB']).toBeGreaterThanOrEqual(1);
+    expect(charge['eC']).toBeGreaterThanOrEqual(1);
+    expect(new Set(L.map(s => result.affectations.find(a => a.stageId === s.stageId)!.enseignantId)).size).toBe(1);
   });
 
   it('un lieu tenu par un seul enseignant n\'est jamais scindé pour un minimum', () => {
@@ -931,5 +955,56 @@ describe('Relecture - détour à partir de trajets de même source', () => {
     const attendu = Math.max(0,
       estimateRoute(COLLEGE, geo).durationMin + estimateRoute(home, geo).durationMin - estimateRoute(COLLEGE, home).durationMin);
     expect(result.affectations[0].detourMin).toBeCloseTo(attendu, 1);
+  });
+});
+
+describe('Lieux - regroupement prioritaire', () => {
+  it('un lieu scindé faute de place est regroupé en faisant de la place ailleurs', () => {
+    // eA a 6 stages isolés proches (capacité 7) et un lieu de 2 élèves près de chez lui.
+    // eB peut reprendre les stages isolés, pas le lieu ; eC (capacité 1) peut prendre 1 élève du lieu.
+    const isoles = Array.from({ length: 6 }, (_, i) => makeStage(`i${i}`, 49.0 + i * 0.05, 6.5));
+    const lieu = [makeStage('l1', 49.2, 6.2), makeStage('l2', 49.2, 6.2)];
+    const ens = [
+      makeEnseignant('eA', 49.21, 6.2, { capacityMax: 7 }),
+      makeEnseignant('eB', 49.1, 6.5, { capacityMax: 7 }),
+      makeEnseignant('eC', 49.3, 6.2, { capacityMax: 1 }),
+    ];
+    const ps = [
+      ...isoles.flatMap(s => [makePair(s.stageId, 'eA', 2, 3), makePair(s.stageId, 'eB', 15, 25)]),
+      ...lieu.flatMap(s => [makePair(s.stageId, 'eA', 1, 2), makePair(s.stageId, 'eC', 10, 15)]),
+    ];
+    const result = solveStageMatching([...isoles, ...lieu], ens, ps, { chargeMinRatio: 0, poidsEquilibrage: 0 });
+    expect(result.affectations).toHaveLength(8);
+    const tenants = new Set(lieu.map(s => result.affectations.find(a => a.stageId === s.stageId)!.enseignantId));
+    expect(tenants.size).toBe(1);
+    expect(result.stats.groupesScindes).toBe(0);
+  });
+});
+
+describe('findSharedStagePlaces', () => {
+  it('liste les lieux dont les élèves ont des enseignants différents', () => {
+    const stages = [
+      makeStage('a1', 49.2, 6.2), makeStage('a2', 49.2001, 6.2), makeStage('a3', 49.2, 6.2001),
+      makeStage('b1', 49.4, 6.2), makeStage('b2', 49.4, 6.2),
+      makeStage('c1', 49.6, 6.2),
+      { stageId: 'd1', eleveId: 'eleve-d1', address: '5 rue Haute, Metz', geoStatus: 'error' as const },
+      { stageId: 'd2', eleveId: 'eleve-d2', address: '5 Rue haute Metz', geoStatus: 'error' as const },
+    ];
+    const ens = new Map([
+      ['eleve-a1', 'eX'], ['eleve-a2', 'eX'], ['eleve-a3', 'eY'],
+      ['eleve-b1', 'eX'], ['eleve-b2', 'eX'],
+      ['eleve-c1', 'eY'],
+      ['eleve-d1', 'eX'], ['eleve-d2', 'eZ'],
+    ]);
+    const places = findSharedStagePlaces(stages, ens);
+    expect(places).toHaveLength(2);
+    const a = places.find(p => p.stages.some(s => s.stageId === 'a1'))!;
+    expect(a.parEnseignant.map(p => [p.enseignantId, p.stages.length])).toEqual([['eX', 2], ['eY', 1]]);
+    expect(places.some(p => p.stages.some(s => s.stageId === 'd1'))).toBe(true);
+  });
+
+  it('ignore les élèves non affectés', () => {
+    const stages = [makeStage('a1', 49.2, 6.2), makeStage('a2', 49.2, 6.2)];
+    expect(findSharedStagePlaces(stages, new Map([['eleve-a1', 'eX']]))).toHaveLength(0);
   });
 });

@@ -957,15 +957,17 @@ function keepsMinimum(ctx: SolverContext, state: SolverState, ensId: string, del
 }
 
 /**
- * Rééquilibrage : tant qu'un enseignant est sous son minimum, il reçoit
- * l'unité dont le transfert coûte le moins (score chez lui − score actuel),
- * prise chez un enseignant qui reste au-dessus de son propre minimum.
+ * Rééquilibrage : tant qu'un enseignant T est sous son minimum, il reprend
+ * EN ENTIER la part d'un lieu tenue par un autre enseignant A, celle dont le
+ * transfert coûte le moins (score chez T − score chez A).
  *
- * Exception : un lieu DÉJÀ partagé entre plusieurs enseignants (trop d'élèves
- * pour un seul) peut céder seulement les stages qui manquent. Sans cela, un
- * enseignant qui habite près du collège, où se trouvent souvent les plus gros
- * lieux, resterait sans élève. Un lieu tenu par un seul enseignant n'est
- * jamais scindé pour atteindre un minimum.
+ * Si A passerait lui-même sous son minimum, il se complète en reprenant à
+ * son tour une part entière chez un troisième enseignant D (chaîne).
+ *
+ * Seules des parts entières changent de main : le nombre d'enseignants sur
+ * un lieu n'augmente jamais pour atteindre un minimum. « Un lieu = un
+ * enseignant » passe avant le minimum ; un enseignant peut donc rester sous
+ * son minimum si aucune part entière ne peut lui revenir.
  */
 function enforceMinimumLoads(
   ctx: SolverContext,
@@ -974,53 +976,178 @@ function enforceMinimumLoads(
 ): number {
   let moves = 0;
   const stuck = new Set<string>();
+  const minOf = (id: string) => ctx.minLoads.get(id) ?? 0;
 
   for (;;) {
     const deficient = ctx.enseignants
-      .filter(e => !stuck.has(e.enseignantId) && loadOf(state, e.enseignantId) < (ctx.minLoads.get(e.enseignantId) ?? 0))
+      .filter(e => !stuck.has(e.enseignantId) && loadOf(state, e.enseignantId) < minOf(e.enseignantId))
       .sort((a, b) =>
-        (loadOf(state, a.enseignantId) - (ctx.minLoads.get(a.enseignantId) ?? 0)) -
-        (loadOf(state, b.enseignantId) - (ctx.minLoads.get(b.enseignantId) ?? 0))
+        (loadOf(state, a.enseignantId) - minOf(a.enseignantId)) -
+        (loadOf(state, b.enseignantId) - minOf(b.enseignantId))
       );
     if (deficient.length === 0) break;
 
     const ensT = deficient[0];
     const idT = ensT.enseignantId;
-    let best: { unit: StageGeoInfo[]; from: string; cost: number } | null = null;
+    type Move = { unit: StageGeoInfo[]; from: string; to: string };
+    let best: { moves: Move[]; cost: number } | null = null;
 
-    const missing = (ctx.minLoads.get(idT) ?? 0) - loadOf(state, idT);
-
-    for (const unit of currentUnits(ctx, state)) {
+    const units = currentUnits(ctx, state);
+    for (const unit of units) {
       const idA = state.affectations.get(unit[0].stageId)!;
       if (idA === idT) continue;
       const ensA = ctx.ensById.get(idA);
       if (!ensA) continue;
 
-      const options: StageGeoInfo[][] = [unit];
-      const cluster = ctx.clusterOf.get(unit[0].stageId);
-      const holders = new Set(cluster?.stages.map(s => state.affectations.get(s.stageId)).filter(Boolean));
-      if (holders.size > 1 && unit.length > missing) options.push(unit.slice(0, missing));
+      const toT = scoreUnit(ctx, state, ensT, unit, loadOf(state, idT), stageById);
+      if (toT === null) continue;
+      const atA = scoreUnit(ctx, state, ensA, unit, loadOf(state, idA) - unit.length, stageById) ?? 0;
+      const cost = toT - atA;
 
-      for (const part of options) {
-        if (!keepsMinimum(ctx, state, idA, -part.length)) continue;
-        const toT = scoreUnit(ctx, state, ensT, part, loadOf(state, idT), stageById);
-        if (toT === null) continue;
-        const atA = scoreUnit(ctx, state, ensA, part, loadOf(state, idA) - part.length, stageById) ?? 0;
-        const cost = toT - atA;
-        if (!best || cost < best.cost) best = { unit: part, from: idA, cost };
+      if (keepsMinimum(ctx, state, idA, -unit.length)) {
+        if (!best || cost < best.cost) best = { moves: [{ unit, from: idA, to: idT }], cost };
+        continue;
       }
+
+      // Chaîne : A cède sa part puis se complète chez un troisième enseignant
+      if (best && cost >= best.cost) continue;
+      unassignStages(state, unit, idA);
+      for (const v of units) {
+        if (v === unit) continue;
+        const idD = state.affectations.get(v[0].stageId);
+        if (!idD || idD === idA || idD === idT) continue;
+        if (loadOf(state, idA) + v.length < minOf(idA)) continue;
+        if (!keepsMinimum(ctx, state, idD, -v.length)) continue;
+        const ensD = ctx.ensById.get(idD);
+        if (!ensD) continue;
+        const toA = scoreUnit(ctx, state, ensA, v, loadOf(state, idA), stageById);
+        if (toA === null) continue;
+        const atD = scoreUnit(ctx, state, ensD, v, loadOf(state, idD) - v.length, stageById) ?? 0;
+        const chainCost = cost + toA - atD;
+        if (!best || chainCost < best.cost) {
+          best = { moves: [{ unit, from: idA, to: idT }, { unit: v, from: idD, to: idA }], cost: chainCost };
+        }
+      }
+      assignStages(state, unit, idA);
     }
 
     if (!best) {
       stuck.add(idT);
       continue;
     }
-    unassignStages(state, best.unit, best.from);
-    assignStages(state, best.unit, idT);
+    for (const m of best.moves) {
+      unassignStages(state, m.unit, m.from);
+      assignStages(state, m.unit, m.to);
+    }
     moves++;
   }
 
   return moves;
+}
+
+// ============================================================
+// REGROUPER LES LIEUX ENCORE PARTAGÉS
+// ============================================================
+
+/**
+ * Un lieu partagé entre plusieurs enseignants est regroupé dès que les
+ * contraintes dures le permettent, même si le détour total augmente : « un
+ * lieu = un enseignant » est la règle prioritaire. Trois façons de retirer
+ * un enseignant du lieu, la moins coûteuse l'emporte :
+ * 1. un autre enseignant du lieu reprend sa part directement ;
+ * 2. idem, après avoir cédé à un troisième enseignant un de ses stages situé
+ *    ailleurs, pour faire de la place ;
+ * 3. un enseignant reprend le lieu en entier (deux enseignants ou plus en moins).
+ * Le minimum par enseignant reste respecté.
+ */
+function consolidatePlaces(
+  ctx: SolverContext,
+  state: SolverState,
+  stageById: Map<string, StageGeoInfo>
+): number {
+  let merges = 0;
+
+  for (const cluster of ctx.clusters) {
+    for (;;) {
+      const parts = new Map<string, StageGeoInfo[]>();
+      for (const s of cluster.stages) {
+        const id = state.affectations.get(s.stageId);
+        if (id) parts.set(id, [...(parts.get(id) ?? []), s]);
+      }
+      if (parts.size <= 1) break;
+
+      type Move = { unit: StageGeoInfo[]; from: string; to: string };
+      let best: { moves: Move[]; cost: number } | null = null;
+      const consider = (moves: Move[], cost: number) => {
+        if (!best || cost < best.cost) best = { moves, cost };
+      };
+      const scoreAt = (id: string, unit: StageGeoInfo[]) =>
+        scoreUnit(ctx, state, ctx.ensById.get(id)!, unit, loadOf(state, id) - unit.length, stageById) ?? 0;
+
+      // 1 et 2 : un enseignant du lieu reprend la part d'un autre
+      for (const [idS, partS] of parts) {
+        if (!keepsMinimum(ctx, state, idS, -partS.length)) continue;
+        const atS = scoreAt(idS, partS);
+        for (const idR of parts.keys()) {
+          if (idR === idS) continue;
+          const ensR = ctx.ensById.get(idR)!;
+          const direct = scoreUnit(ctx, state, ensR, partS, loadOf(state, idR), stageById);
+          if (direct !== null) {
+            consider([{ unit: partS, from: idS, to: idR }], direct - atS);
+            continue;
+          }
+          // Faire de la place chez R : une de ses parts ailleurs part chez C
+          const inCluster = new Set(cluster.stages.map(s => s.stageId));
+          for (const v of currentUnits(ctx, state)) {
+            if (state.affectations.get(v[0].stageId) !== idR || inCluster.has(v[0].stageId)) continue;
+            if (loadOf(state, idR) - v.length + partS.length > ensR.capacityMax) continue;
+            if (!keepsMinimum(ctx, state, idR, partS.length - v.length)) continue;
+            const atR = scoreAt(idR, v);
+            unassignStages(state, v, idR);
+            const toR = scoreUnit(ctx, state, ensR, partS, loadOf(state, idR), stageById);
+            if (toR !== null) {
+              for (const ensC of ctx.enseignants) {
+                const idC = ensC.enseignantId;
+                if (idC === idR || idC === idS) continue;
+                const toC = scoreUnit(ctx, state, ensC, v, loadOf(state, idC), stageById);
+                if (toC === null) continue;
+                consider(
+                  [{ unit: v, from: idR, to: idC }, { unit: partS, from: idS, to: idR }],
+                  toR - atS + toC - atR
+                );
+              }
+            }
+            assignStages(state, v, idR);
+          }
+        }
+      }
+
+      // 3 : un seul enseignant reprend tout le lieu
+      const all = [...parts.values()].flat();
+      if ([...parts].every(([id, part]) => keepsMinimum(ctx, state, id, -part.length))) {
+        const current = [...parts].reduce((sum, [id, part]) => sum + scoreAt(id, part), 0);
+        for (const [id, part] of parts) unassignStages(state, part, id);
+        for (const ensE of ctx.enseignants) {
+          const toE = scoreUnit(ctx, state, ensE, all, loadOf(state, ensE.enseignantId), stageById);
+          if (toE === null) continue;
+          consider(
+            [...parts].map(([id, part]) => ({ unit: part, from: id, to: ensE.enseignantId })),
+            toE - current
+          );
+        }
+        for (const [id, part] of parts) assignStages(state, part, id);
+      }
+
+      const chosen = best as { moves: Move[]; cost: number } | null;
+      if (!chosen) break;
+      // Retirer d'abord toutes les parts déplacées, puis les affecter
+      for (const m of chosen.moves) unassignStages(state, m.unit, m.from);
+      for (const m of chosen.moves) assignStages(state, m.unit, m.to);
+      merges++;
+    }
+  }
+
+  return merges;
 }
 
 // ============================================================
@@ -1311,6 +1438,11 @@ export function solveStageMatching(
   }
   placeUnassigned(ctx, state, stageById);
 
+  // Phase 2 ter : regrouper les lieux encore partagés (règle prioritaire)
+  if (consolidatePlaces(ctx, state, stageById) > 0 && opts.useLocalSearch) {
+    localSearch(ctx, state, stageById);
+  }
+
   // Phase 3 : repli collège (direction du domicile)
   const affectationsAvantFallback = new Set(state.affectations.keys());
   if (opts.collegeGeo) {
@@ -1461,6 +1593,47 @@ export function solveStageMatching(
   }
 
   return result;
+}
+
+// ============================================================
+// LIEUX PARTAGÉS (affichage du résultat)
+// ============================================================
+
+export interface SharedStagePlace {
+  /** Stages du lieu (à moins de `clusterDistanceKm`, ou même adresse) */
+  stages: StageGeoInfo[];
+  /** Répartition du lieu par enseignant, la plus grosse part d'abord */
+  parEnseignant: Array<{ enseignantId: string; stages: StageGeoInfo[] }>;
+}
+
+/**
+ * Lieux de stage dont les élèves sont suivis par plusieurs enseignants,
+ * selon le même regroupement que l'algorithme (stages à moins de
+ * `clusterDistanceKm`, ou à la même adresse s'ils ne sont pas localisés).
+ * Seuls les stages affectés comptent.
+ */
+export function findSharedStagePlaces(
+  stages: StageGeoInfo[],
+  enseignantParEleve: Map<string, string>,
+  clusterDistanceKm = 1
+): SharedStagePlace[] {
+  const affectes = stages.filter(s => s.eleveId && enseignantParEleve.has(s.eleveId));
+  const places: SharedStagePlace[] = [];
+  for (const cluster of buildClusters(affectes, clusterDistanceKm)) {
+    const parts = new Map<string, StageGeoInfo[]>();
+    for (const s of cluster.stages) {
+      const id = enseignantParEleve.get(s.eleveId)!;
+      parts.set(id, [...(parts.get(id) ?? []), s]);
+    }
+    if (parts.size < 2) continue;
+    places.push({
+      stages: cluster.stages,
+      parEnseignant: [...parts]
+        .map(([enseignantId, list]) => ({ enseignantId, stages: list }))
+        .sort((a, b) => b.stages.length - a.stages.length),
+    });
+  }
+  return places.sort((a, b) => b.parEnseignant.length - a.parEnseignant.length || b.stages.length - a.stages.length);
 }
 
 // ============================================================

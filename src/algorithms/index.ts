@@ -8,7 +8,9 @@ export {
   solveStageMatching,
   toStageGeoInfo,
   toEnseignantGeoInfo,
+  findSharedStagePlaces,
 } from './stageSolver';
+export type { SharedStagePlace } from './stageSolver';
 export { solveCustom } from './solverCustom';
 export {
   assignTimeSlots,

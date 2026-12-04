@@ -170,3 +170,67 @@
   background: #475569;
   color: #fff;
 }
+
+/* Lieux de stage suivis par plusieurs enseignants */
+.board-lieux-partages {
+  margin: 12px 16px 0;
+  border: 1px solid var(--warning);
+  border-radius: 10px;
+  background: var(--warning-soft);
+  color: var(--text);
+}
+
+.board-lieux-partages-tete {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  width: 100%;
+  padding: 10px 14px;
+  border: none;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.board-lieux-partages-tete svg {
+  flex-shrink: 0;
+  color: var(--warning-text, var(--warning-deep));
+}
+
+.board-lieux-partages-aide {
+  font-size: 0.875rem;
+  color: var(--text-secondary);
+}
+
+.board-lieux-partages-liste {
+  margin: 0;
+  padding: 0 14px 12px 40px;
+  font-size: 0.875rem;
+  line-height: 1.5;
+}
+
+.board-lieux-partages-liste > li + li {
+  margin-top: 8px;
+}
+
+.board-lieu-nom {
+  font-weight: 600;
+}
+
+.board-lieu-adresse,
+.board-lieu-compte {
+  font-weight: 400;
+  color: var(--text-secondary);
+}
+
+.board-lieu-parts {
+  margin: 2px 0 0;
+  padding-left: 18px;
+}
+
+.board-lieu-enseignant {
+  font-weight: 600;
+}
