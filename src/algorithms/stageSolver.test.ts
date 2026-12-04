@@ -3,8 +3,8 @@
 // ============================================================
 
 import { describe, it, expect } from 'vitest';
-import { solveStageMatching } from './stageSolver';
-import { selectCandidateTeachers } from '../infrastructure/geo/stageGeoWorkflow';
+import { solveStageMatching, toEnseignantGeoInfo } from './stageSolver';
+import { selectCandidateTeachers, selectCandidatePairs } from '../infrastructure/geo/stageGeoWorkflow';
 import type {
   StageGeoInfo,
   EnseignantGeoInfo,
@@ -735,5 +735,113 @@ describe('Stage Solver - Minimum par enseignant', () => {
     const result = solveStageMatching(stages, enseignants, pairs, { ...base, chargeMinRatio: 0.5 });
     expect(result.stats.chargeParEnseignant['eB']).toBeGreaterThanOrEqual(1);
     expect(result.affectations.every(a => !a.explication.includes('🎲'))).toBe(true);
+  });
+});
+
+// ============================================================
+// CORRECTIONS ISSUES DE LA RELECTURE
+// ============================================================
+
+describe('Relecture - candidats', () => {
+  it('un enseignant qui habite au collège a des trajets calculés vers les stages proches', () => {
+    // 12 stages près du collège, dans l'axe nord ; 10 enseignants loin au nord (détour nul)
+    const stages = Array.from({ length: 12 }, (_, i) => makeStage(`s${i}`, 49.1658 + i * 0.002, 6.1375));
+    const loin = Array.from({ length: 10 }, (_, i) => makeEnseignant(`n${i}`, 49.40 + i * 0.01, 6.1375));
+    const auCollege = makeEnseignant('eCollege', 49.1570, 6.1376);
+
+    const parStage = stages.flatMap(st =>
+      selectCandidateTeachers(st.geo!, [...loin, auCollege], { maxCandidats: 10, maxDistanceKm: 20, collegeGeo: COLLEGE })
+    );
+    expect(parStage.some(e => e.enseignantId === 'eCollege')).toBe(false); // le défaut constaté
+
+    const couples = selectCandidatePairs(stages, [...loin, auCollege], {
+      maxCandidatsParStage: 10, maxCandidatsParEnseignant: 5, maxDistanceKm: 20, collegeGeo: COLLEGE,
+    });
+    expect(couples.filter(c => c.enseignant.enseignantId === 'eCollege')).toHaveLength(5);
+  });
+
+  it('écarte un enseignant qui dépasse presque sûrement la limite par la route', () => {
+    const stageGeo = { lat: 49.0, lon: 6.2 };
+    const a19km = makeEnseignant('e19', 49.171, 6.2); // 19 km à vol d'oiseau > 20 / 1,15
+    const a17km = makeEnseignant('e17', 49.153, 6.2); // 17 km
+    const ids = selectCandidateTeachers(stageGeo, [a19km, a17km], { maxCandidats: 10, maxDistanceKm: 20 })
+      .map(e => e.enseignantId);
+    expect(ids).toEqual(['e17']);
+  });
+});
+
+describe('Relecture - score du détour sans plafond', () => {
+  it("préfère 35 min de détour à 95 min, quel que soit l'ordre des enseignants", () => {
+    const stages = [makeStage('s1', 49.2468, 6.1375, { collegeRoute: { distanceKm: 10, durationMin: 10 } })];
+    const a = makeEnseignant('eA', 49.30, 6.30, { collegeRoute: { distanceKm: 20, durationMin: 20 } });
+    const b = makeEnseignant('eB', 49.00, 6.30, { collegeRoute: { distanceKm: 20, durationMin: 20 } });
+    const pairs = [makePair('s1', 'eA', 40, 45), makePair('s1', 'eB', 60, 105)]; // détours 35 et 95 min
+    const opts = { collegeGeo: COLLEGE, dureeMaxMin: 120, distanceMaxKm: 100, chargeMinRatio: 0 };
+
+    for (const ordre of [[b, a], [a, b]]) {
+      const result = solveStageMatching(stages, ordre, pairs, opts);
+      expect(result.affectations[0].enseignantId).toBe('eA');
+    }
+  });
+});
+
+describe('Relecture - replis', () => {
+  it('un groupe en repli reste entier chez un enseignant qui peut tout prendre', () => {
+    // 3 stages au même endroit, 16 km au nord du collège, aucun trajet calculé
+    const stages = ['s1', 's2', 's3'].map(id => makeStage(id, 49.30, 6.1375));
+    const enseignants = [
+      makeEnseignant('eNord', 49.40, 6.1375, { capacityMax: 2 }), // dans le cône, mais trop petit
+      makeEnseignant('eSud', 48.95, 6.1375, { capacityMax: 5 }),
+    ];
+    const result = solveStageMatching(stages, enseignants, [], { collegeGeo: COLLEGE, chargeMinRatio: 0 });
+
+    expect(result.affectations).toHaveLength(3);
+    expect(new Set(result.affectations.map(a => a.enseignantId))).toEqual(new Set(['eSud']));
+  });
+});
+
+describe('Relecture - statistiques et capacité', () => {
+  it('durée et distance moyennes calculées sur les affectations normales', () => {
+    const stages = [makeStage('s1', 49.2, 6.2), { stageId: 's2', eleveId: 'eleve-s2', address: 'Inconnue', geoStatus: 'error' as const }];
+    const result = solveStageMatching(stages, [makeEnseignant('e1', 49.21, 6.2)], [makePair('s1', 'e1', 10, 20)]);
+    expect(result.affectations).toHaveLength(2);
+    expect(result.stats.dureeMoyenneMin).toBe(20);
+    expect(result.stats.distanceMoyenneKm).toBe(10);
+  });
+
+  it('une capacité de 0 reste 0', () => {
+    const ens = toEnseignantGeoInfo({ id: 'e1', nom: 'N', prenom: 'P', capaciteStage: 0 });
+    expect(ens.capacityMax).toBe(0);
+    const absente = toEnseignantGeoInfo({ id: 'e2', nom: 'N', prenom: 'P' });
+    expect(absente.capacityMax).toBe(10);
+  });
+});
+
+describe('Relecture - minimum et lieux déjà partagés', () => {
+  // 10 élèves au même endroit : trop pour un seul enseignant (capacité 7)
+  const stages = Array.from({ length: 10 }, (_, i) => makeStage(`s${i}`, 49.2, 6.2));
+  const enseignants = ['eA', 'eB', 'eC'].map(id => makeEnseignant(id, 49.21, 6.2, { capacityMax: 7 }));
+  const pairs = stages.flatMap(s => [
+    makePair(s.stageId, 'eA', 1, 2), makePair(s.stageId, 'eB', 1, 2), makePair(s.stageId, 'eC', 3, 5),
+  ]);
+  const base = { poidsEquilibrage: 0, useLocalSearch: true };
+
+  it('sans minimum, le lieu est partagé entre deux enseignants seulement', () => {
+    const result = solveStageMatching(stages, enseignants, pairs, { ...base, chargeMinRatio: 0 });
+    expect(result.stats.chargeParEnseignant['eC']).toBe(0);
+  });
+
+  it('un lieu déjà partagé cède ce qu\'il faut pour que personne ne reste sans élève', () => {
+    const result = solveStageMatching(stages, enseignants, pairs, { ...base, chargeMinRatio: 0.5 });
+    expect(result.stats.chargeParEnseignant['eC']).toBeGreaterThanOrEqual(1); // cible 3,3 → minimum 1
+    expect(result.affectations).toHaveLength(10);
+  });
+
+  it('un lieu tenu par un seul enseignant n\'est jamais scindé pour un minimum', () => {
+    const petits = stages.slice(0, 4);
+    const result = solveStageMatching(petits, enseignants, pairs.filter(p => petits.some(s => s.stageId === p.stageId)), {
+      ...base, chargeMinRatio: 1,
+    });
+    expect(new Set(result.affectations.map(a => a.enseignantId)).size).toBe(1);
   });
 });

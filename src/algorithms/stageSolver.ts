@@ -304,9 +304,17 @@ interface ScoringContext {
   tourneeKm?: number;    // Distance au plus proche stage déjà visité par l'enseignant
 }
 
-/** Normalisation : au-delà de ces valeurs, le critère est au maximum */
-const DETOUR_MIN_NORM = 30;
-const DETOUR_KM_NORM = 25;
+/**
+ * Échelles du détour : score = 100 × (1 − e^(−détour / échelle)). Même pente
+ * qu'une règle linéaire sur 30 min / 25 km pour les petits détours, mais sans
+ * plafond : 35 min et 95 min ne valent jamais la même chose.
+ */
+const DETOUR_MIN_SCALE = 30;
+const DETOUR_KM_SCALE = 25;
+
+function saturatingScore(value: number, scale: number): number {
+  return 100 * (1 - Math.exp(-Math.max(0, value) / scale));
+}
 
 /**
  * Calcule le score d'un candidat (plus petit = meilleur)
@@ -331,8 +339,8 @@ function computeCandidateScore(
   let scoreDuree: number;
   let scoreDistance: number;
   if (ctx.detour) {
-    scoreDuree = Math.min(ctx.detour.detourMin / DETOUR_MIN_NORM, 1) * 100;
-    scoreDistance = Math.min(ctx.detour.detourKm / DETOUR_KM_NORM, 1) * 100;
+    scoreDuree = saturatingScore(ctx.detour.detourMin, DETOUR_MIN_SCALE);
+    scoreDistance = saturatingScore(ctx.detour.detourKm, DETOUR_KM_SCALE);
   } else {
     scoreDuree = Math.min(pair.durationMin / 60, 1) * 100;
     scoreDistance = Math.min(pair.distanceKm / 50, 1) * 100;
@@ -884,6 +892,12 @@ function keepsMinimum(ctx: SolverContext, state: SolverState, ensId: string, del
  * Rééquilibrage : tant qu'un enseignant est sous son minimum, il reçoit
  * l'unité dont le transfert coûte le moins (score chez lui − score actuel),
  * prise chez un enseignant qui reste au-dessus de son propre minimum.
+ *
+ * Exception : un lieu DÉJÀ partagé entre plusieurs enseignants (trop d'élèves
+ * pour un seul) peut céder seulement les stages qui manquent. Sans cela, un
+ * enseignant qui habite près du collège, où se trouvent souvent les plus gros
+ * lieux, resterait sans élève. Un lieu tenu par un seul enseignant n'est
+ * jamais scindé pour atteindre un minimum.
  */
 function enforceMinimumLoads(
   ctx: SolverContext,
@@ -906,16 +920,27 @@ function enforceMinimumLoads(
     const idT = ensT.enseignantId;
     let best: { unit: StageGeoInfo[]; from: string; cost: number } | null = null;
 
+    const missing = (ctx.minLoads.get(idT) ?? 0) - loadOf(state, idT);
+
     for (const unit of currentUnits(ctx, state)) {
       const idA = state.affectations.get(unit[0].stageId)!;
-      if (idA === idT || !keepsMinimum(ctx, state, idA, -unit.length)) continue;
+      if (idA === idT) continue;
       const ensA = ctx.ensById.get(idA);
       if (!ensA) continue;
-      const toT = scoreUnit(ctx, state, ensT, unit, loadOf(state, idT), stageById);
-      if (toT === null) continue;
-      const atA = scoreUnit(ctx, state, ensA, unit, loadOf(state, idA) - unit.length, stageById) ?? 0;
-      const cost = toT - atA;
-      if (!best || cost < best.cost) best = { unit, from: idA, cost };
+
+      const options: StageGeoInfo[][] = [unit];
+      const cluster = ctx.clusterOf.get(unit[0].stageId);
+      const holders = new Set(cluster?.stages.map(s => state.affectations.get(s.stageId)).filter(Boolean));
+      if (holders.size > 1 && unit.length > missing) options.push(unit.slice(0, missing));
+
+      for (const part of options) {
+        if (!keepsMinimum(ctx, state, idA, -part.length)) continue;
+        const toT = scoreUnit(ctx, state, ensT, part, loadOf(state, idT), stageById);
+        if (toT === null) continue;
+        const atA = scoreUnit(ctx, state, ensA, part, loadOf(state, idA) - part.length, stageById) ?? 0;
+        const cost = toT - atA;
+        if (!best || cost < best.cost) best = { unit: part, from: idA, cost };
+      }
     }
 
     if (!best) {
@@ -1027,11 +1052,10 @@ function placeUnassigned(
 // ============================================================
 
 /**
- * Affecte les stages encore libres, groupe par groupe : d'abord à un
- * enseignant qui peut prendre tout ce qui reste du groupe, sinon stage par
- * stage en préférant l'enseignant qui a déjà un stage du même groupe.
+ * Affecte les stages encore libres, groupe par groupe, à un enseignant qui
+ * peut prendre TOUT ce qui reste du groupe (le premier selon `rank`).
  */
-function assignRemaining(
+function assignRemainingWhole(
   ctx: SolverContext,
   state: SolverState,
   clusters: StageCluster[],
@@ -1040,7 +1064,6 @@ function assignRemaining(
   stageFilter: (stage: StageGeoInfo) => boolean = () => true
 ): number {
   let count = 0;
-
   for (const cluster of clusters) {
     const remaining = cluster.stages.filter(s => !state.affectations.has(s.stageId) && stageFilter(s));
     if (remaining.length === 0) continue;
@@ -1054,17 +1077,35 @@ function assignRemaining(
     if (whole.length > 0) {
       assignStages(state, remaining, whole[0].enseignantId);
       count += remaining.length;
-      continue;
     }
+  }
+  return count;
+}
 
-    for (const stage of remaining) {
+/**
+ * Dernier recours pour un groupe que personne ne peut prendre en entier :
+ * stage par stage, en préférant l'enseignant qui a déjà un stage du groupe,
+ * puis celui qui peut en absorber le plus (le moins de morceaux possible).
+ */
+function assignRemainingSplit(
+  ctx: SolverContext,
+  state: SolverState,
+  isCandidate: (ens: EnseignantGeoInfo, stage: StageGeoInfo) => boolean
+): number {
+  let count = 0;
+  for (const cluster of ctx.clusters) {
+    for (const stage of cluster.stages) {
+      if (state.affectations.has(stage.stageId)) continue;
       const holders = new Set(
         cluster.stages.map(s => state.affectations.get(s.stageId)).filter((id): id is string => !!id)
       );
+      const spare = (e: EnseignantGeoInfo) => e.capacityMax - loadOf(state, e.enseignantId);
       const candidats = ctx.enseignants
-        .filter(e => loadOf(state, e.enseignantId) < e.capacityMax && isCandidate(e, stage))
+        .filter(e => spare(e) > 0 && isCandidate(e, stage))
         .sort((a, b) =>
-          Number(holders.has(b.enseignantId)) - Number(holders.has(a.enseignantId)) || rank(a, b, stage)
+          Number(holders.has(b.enseignantId)) - Number(holders.has(a.enseignantId)) ||
+          spare(b) - spare(a) ||
+          loadOf(state, a.enseignantId) - loadOf(state, b.enseignantId)
         );
       if (candidats.length > 0) {
         assignStages(state, [stage], candidats[0].enseignantId);
@@ -1072,13 +1113,14 @@ function assignRemaining(
       }
     }
   }
-
   return count;
 }
 
 /**
- * Repli collège : stages libres confiés à un enseignant dont le domicile est
- * dans la même direction depuis le collège (cône), le moindre détour d'abord.
+ * Repli collège : groupes libres confiés EN ENTIER à un enseignant dont le
+ * domicile est dans la même direction depuis le collège (cône), le moindre
+ * détour d'abord. Un groupe qu'aucun enseignant du cône ne peut prendre en
+ * entier passe au repli final, qui tente encore de le garder entier.
  */
 function fallbackCollegeAssignment(ctx: SolverContext, state: SolverState): number {
   const college = ctx.opts.collegeGeo;
@@ -1092,7 +1134,7 @@ function fallbackCollegeAssignment(ctx: SolverContext, state: SolverState): numb
       distanceBetween(college, a.representative.geo!) - distanceBetween(college, b.representative.geo!)
     );
 
-  const count = assignRemaining(
+  const count = assignRemainingWhole(
     ctx, state, clusters,
     (ens, stage) =>
       !!ens.homeGeo && !!stage.geo &&
@@ -1114,14 +1156,16 @@ function fallbackCollegeAssignment(ctx: SolverContext, state: SolverState): numb
 }
 
 /**
- * Repli final : stages restants confiés aux enseignants les moins chargés.
+ * Repli final : groupes restants confiés en entier à l'enseignant le moins
+ * chargé qui peut tout prendre ; sinon scindés en un minimum de morceaux.
  */
 function fallbackRandomAssignment(ctx: SolverContext, state: SolverState): number {
-  const count = assignRemaining(
-    ctx, state, ctx.clusters,
-    (ens, stage) => isEligibleForFallback(ens, stage),
-    (a, b) => loadOf(state, a.enseignantId) - loadOf(state, b.enseignantId)
-  );
+  const eligible = (ens: EnseignantGeoInfo, stage: StageGeoInfo) => isEligibleForFallback(ens, stage);
+  const count =
+    assignRemainingWhole(
+      ctx, state, ctx.clusters, eligible,
+      (a, b) => loadOf(state, a.enseignantId) - loadOf(state, b.enseignantId)
+    ) + assignRemainingSplit(ctx, state, eligible);
 
   if (ctx.opts.verbose) {
     console.log(`[StageSolver] Fallback aléatoire: ${count} affectations`);
@@ -1214,6 +1258,7 @@ export function solveStageMatching(
   let distanceTotale = 0;
   let detourTotal = 0;
   let detourCount = 0;
+  let normalCount = 0;
 
   for (const stage of stages) {
     const enseignantId = state.affectations.get(stage.stageId);
@@ -1227,6 +1272,7 @@ export function solveStageMatching(
       const isFallbackCollege = !isNormalAffectation && affectationsApresCollegeFallback.has(stage.stageId);
 
       if (pair && isNormalAffectation) {
+        normalCount++;
         dureeTotale += pair.durationMin;
         distanceTotale += pair.distanceKm;
         if (detour) {
@@ -1325,9 +1371,10 @@ export function solveStageMatching(
       totalAffectes: affectations.length,
       totalNonAffectes: nonAffectes.length,
       dureeTotaleMin: dureeTotale,
-      dureeMoyenneMin: affectations.length > 0 ? dureeTotale / affectations.length : 0,
+      // Moyennes sur les affectations normales : les replis n'entrent pas dans les totaux
+      dureeMoyenneMin: normalCount > 0 ? dureeTotale / normalCount : 0,
       distanceTotaleKm: distanceTotale,
-      distanceMoyenneKm: affectations.length > 0 ? distanceTotale / affectations.length : 0,
+      distanceMoyenneKm: normalCount > 0 ? distanceTotale / normalCount : 0,
       detourMoyenMin: detourCount > 0 ? detourTotal / detourCount : undefined,
       groupesScindes,
       chargeParEnseignant,
@@ -1413,7 +1460,7 @@ export function toEnseignantGeoInfo(ens: {
     homeGeo: ens.lat && ens.lon ? { lat: ens.lat, lon: ens.lon } : undefined,
     homeGeoStatus: toGeoStatus(ens.geoStatus),
     homeGeoErrorMessage: ens.geoErrorMessage,
-    capacityMax: ens.capaciteStage || 10,
+    capacityMax: ens.capaciteStage ?? 10, // 0 = aucun stage (pas « non défini »)
     classesEnCharge: ens.classesEnCharge,
     estProfPrincipal: ens.estProfPrincipal,
     classePP: ens.classePP,

@@ -23,7 +23,7 @@
 
 import { describe, it, expect } from 'vitest';
 import { solveStageMatching } from './stageSolver';
-import { selectCandidateTeachers } from '../infrastructure/geo/stageGeoWorkflow';
+import { selectCandidatePairs } from '../infrastructure/geo/stageGeoWorkflow';
 import { estimateRoute, haversineDistance } from '../infrastructure/geo/hash';
 import type {
   StageGeoInfo,
@@ -123,21 +123,33 @@ function generateScenario(seed: number, nStages = 120, nEns = 25): Scenario {
   return { stages, enseignants, road };
 }
 
-/** Trajets domicile → stage calculés comme dans l'application (N candidats par stage) */
+/**
+ * Trajets domicile → stage calculés comme dans l'application. Mode
+ * « domicile » : l'ancien choix (N plus proches du stage, limite à vol
+ * d'oiseau), pour l'ancienne version. Mode « détour » : selectCandidatePairs.
+ */
 function buildPairs(sc: Scenario, mode: 'domicile' | 'detour', maxDistanceKm: number, maxCandidats = 10): TeacherStagePair[] {
-  const pairs: TeacherStagePair[] = [];
-  for (const s of sc.stages) {
-    const candidats = selectCandidateTeachers(s.geo!, sc.enseignants, {
-      maxCandidats,
+  const couples: Array<{ s: StageGeoInfo; e: EnseignantGeoInfo }> = [];
+  if (mode === 'detour') {
+    for (const { stage, enseignant } of selectCandidatePairs(sc.stages, sc.enseignants, {
+      maxCandidatsParStage: maxCandidats,
+      maxCandidatsParEnseignant: maxCandidats,
       maxDistanceKm,
-      collegeGeo: mode === 'detour' ? COLLEGE : undefined,
-    });
-    for (const e of candidats) {
-      const m = sc.road(e.homeGeo!, s.geo!);
-      pairs.push({ stageId: s.stageId, enseignantId: e.enseignantId, ...m, isValid: true });
+      collegeGeo: COLLEGE,
+    })) couples.push({ s: stage, e: enseignant });
+  } else {
+    for (const s of sc.stages) {
+      const proches = sc.enseignants
+        .map(e => ({ e, d: haversineDistance(s.geo!.lat, s.geo!.lon, e.homeGeo!.lat, e.homeGeo!.lon) }))
+        .filter(c => c.d <= maxDistanceKm)
+        .sort((a, b) => a.d - b.d)
+        .slice(0, maxCandidats);
+      for (const { e } of proches) couples.push({ s, e });
     }
   }
-  return pairs;
+  return couples.map(({ s, e }) => ({
+    stageId: s.stageId, enseignantId: e.enseignantId, ...sc.road(e.homeGeo!, s.geo!), isValid: true,
+  }));
 }
 
 function withCollegeRoutes(sc: Scenario): Scenario {
@@ -385,10 +397,13 @@ describe.skipIf(!process.env.BENCH)('Banc d\'essai - affectation des stages', ()
     }));
     console.table(table);
 
-    // Garde-fous : groupes gardés ensemble, détour raisonnable face à la borne
+    // Garde-fous : groupes gardés ensemble (un lieu déjà partagé peut céder un
+    // élève pour le minimum par enseignant), personne sans élève, détour
+    // raisonnable face à la borne
     const nouvelle = rows.get('Nouvelle version')!;
     const borne = rows.get('Optimum détour (borne)')!;
-    expect(avg(nouvelle, 'lieuxPartages')).toBeLessThanOrEqual(1);
+    expect(avg(nouvelle, 'lieuxPartages')).toBeLessThanOrEqual(2);
+    expect(Math.min(...nouvelle.map(m => m.chargeMin))).toBeGreaterThanOrEqual(1);
     expect(avg(nouvelle, 'detourTotal')).toBeLessThan(1.5 * avg(borne, 'detourTotal'));
   });
 });

@@ -59,6 +59,7 @@ export {
   computeRoutePairs,
   computeCollegeRoutes,
   selectCandidateTeachers,
+  selectCandidatePairs,
   buildRoutePairsMap,
   getRoutePair,
   type RouteBatchResult,

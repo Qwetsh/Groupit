@@ -273,7 +273,7 @@ export function StepRecap({ onBack }: StepRecapProps) {
           lon: e.lon,
           geoStatus: e.geoStatus,
           geoErrorMessage: e.geoErrorMessage,
-          capaciteStage: e.capaciteStage || scenario.parametres.suiviStage?.capaciteTuteurDefaut || 10,
+          capaciteStage: e.capaciteStage ?? scenario.parametres.suiviStage?.capaciteTuteurDefaut ?? 10,
           classesEnCharge: e.classesEnCharge,
           stageExclusions: e.stageExclusions,
         }));

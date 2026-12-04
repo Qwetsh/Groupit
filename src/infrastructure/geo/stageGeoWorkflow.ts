@@ -106,6 +106,45 @@ export async function getRouteMetrics(
 }
 
 /**
+ * Rapport minimal entre distance routière et vol d'oiseau : un enseignant plus
+ * loin que `maxDistanceKm / MIN_ROAD_FACTOR` à vol d'oiseau dépasse presque
+ * sûrement la limite par la route ; inutile de calculer son trajet.
+ */
+const MIN_ROAD_FACTOR = 1.15;
+
+interface CandidateOptions {
+  maxDistanceKm: number;
+  collegeGeo?: GeoPoint;
+  maxDetourKm?: number;
+}
+
+/**
+ * Note un couple enseignant-stage pour le choix des candidats, ou null s'il
+ * est hors de portée (trop loin du domicile ET pas sur la route du collège).
+ */
+function rateCandidate(
+  stageGeo: GeoPoint,
+  home: GeoPoint,
+  { maxDistanceKm, collegeGeo, maxDetourKm = 8 }: CandidateOptions
+): { distance: number; detour?: number } | null {
+  const distance = haversineDistance(stageGeo.lat, stageGeo.lon, home.lat, home.lon);
+  const detour = collegeGeo ? estimateDetourKm(collegeGeo, home, stageGeo) : undefined;
+  const nearHome = distance <= maxDistanceKm / MIN_ROAD_FACTOR;
+  const onTheWay = detour !== undefined && detour <= maxDetourKm;
+  return nearHome || onTheWay ? { distance, detour } : null;
+}
+
+function compareCandidates(
+  a: { distance: number; detour?: number },
+  b: { distance: number; detour?: number }
+): number {
+  if (a.detour !== undefined && b.detour !== undefined) {
+    return (a.detour - b.detour) || (a.distance - b.distance);
+  }
+  return a.distance - b.distance;
+}
+
+/**
  * Choisit, pour un stage, les enseignants dont on calculera le trajet.
  *
  * - Sans collège : les N plus proches du stage, dans la limite `maxDistanceKm`.
@@ -116,35 +155,68 @@ export async function getRouteMetrics(
 export function selectCandidateTeachers(
   stageGeo: GeoPoint,
   enseignants: EnseignantGeoInfo[],
-  options: { maxCandidats: number; maxDistanceKm: number; collegeGeo?: GeoPoint; maxDetourKm?: number }
+  options: CandidateOptions & { maxCandidats: number }
 ): EnseignantGeoInfo[] {
-  const { maxCandidats, maxDistanceKm, collegeGeo, maxDetourKm = 8 } = options;
-  const scored = enseignants
+  return enseignants
     .filter(e => e.homeGeo)
-    .map(e => {
-      const home = e.homeGeo!;
-      const distance = haversineDistance(stageGeo.lat, stageGeo.lon, home.lat, home.lon);
-      const detour = collegeGeo ? estimateDetourKm(collegeGeo, home, stageGeo) : undefined;
-      return { e, distance, detour };
-    })
-    .filter(c => c.distance <= maxDistanceKm || (c.detour !== undefined && c.detour <= maxDetourKm));
+    .map(e => ({ e, rating: rateCandidate(stageGeo, e.homeGeo!, options) }))
+    .filter((c): c is { e: EnseignantGeoInfo; rating: { distance: number; detour?: number } } => c.rating !== null)
+    .sort((a, b) => compareCandidates(a.rating, b.rating))
+    .slice(0, options.maxCandidats)
+    .map(c => c.e);
+}
 
-  scored.sort((a, b) =>
-    collegeGeo ? (a.detour! - b.detour!) || (a.distance - b.distance) : a.distance - b.distance
-  );
-  return scored.slice(0, maxCandidats).map(c => c.e);
+/**
+ * Couples enseignant-stage dont on calculera le trajet : les N meilleurs
+ * enseignants de chaque stage, PLUS les K meilleurs stages de chaque
+ * enseignant. La seconde passe compte : avec le critère du détour, un
+ * enseignant qui habite près du collège n'est jamais dans le haut du
+ * classement d'un stage (tout stage lui coûte un aller-retour) ; sans elle,
+ * il n'aurait aucun trajet calculé et resterait sans élève.
+ */
+export function selectCandidatePairs(
+  stages: StageGeoInfo[],
+  enseignants: EnseignantGeoInfo[],
+  options: CandidateOptions & { maxCandidatsParStage: number; maxCandidatsParEnseignant: number }
+): Array<{ stage: StageGeoInfo; enseignant: EnseignantGeoInfo }> {
+  const located = enseignants.filter(e => e.homeGeo);
+  const chosen = new Map<string, { stage: StageGeoInfo; enseignant: EnseignantGeoInfo }>();
+  const add = (stage: StageGeoInfo, enseignant: EnseignantGeoInfo) =>
+    chosen.set(`${stage.stageId}:${enseignant.enseignantId}`, { stage, enseignant });
+
+  for (const stage of stages) {
+    if (!stage.geo) continue;
+    const candidats = selectCandidateTeachers(stage.geo, located, {
+      ...options,
+      maxCandidats: options.maxCandidatsParStage,
+    });
+    for (const e of candidats) add(stage, e);
+  }
+
+  for (const e of located) {
+    const ranked = stages
+      .filter(s => s.geo)
+      .map(s => ({ s, rating: rateCandidate(s.geo!, e.homeGeo!, options) }))
+      .filter((c): c is { s: StageGeoInfo; rating: { distance: number; detour?: number } } => c.rating !== null)
+      .sort((a, b) => compareCandidates(a.rating, b.rating))
+      .slice(0, options.maxCandidatsParEnseignant);
+    for (const { s } of ranked) add(s, e);
+  }
+
+  return [...chosen.values()];
 }
 
 /**
  * Calcule les trajets pour toutes les paires enseignant-stage nécessaires
- * Optimisation: limite aux N enseignants candidats de chaque stage
- * (voir selectCandidateTeachers)
+ * Optimisation: limite aux couples candidats (voir selectCandidatePairs)
  */
 export async function computeRoutePairs(
   stages: StageGeoInfo[],
   enseignants: EnseignantGeoInfo[],
   options?: {
     maxCandidatsParStage?: number;
+    /** Nombre de stages garantis à chaque enseignant dans le calcul (défaut 10) */
+    maxCandidatsParEnseignant?: number;
     maxDistanceKm?: number;
     /** Position du collège : les candidats sont choisis selon le détour */
     collegeGeo?: GeoPoint;
@@ -171,22 +243,20 @@ export async function computeRoutePairs(
     to: GeoPoint;
   }> = [];
   
-  for (const stage of validStages) {
-    const candidats = selectCandidateTeachers(stage.geo!, validEnseignants, {
-      maxCandidats,
-      maxDistanceKm,
-      collegeGeo: options?.collegeGeo,
-      maxDetourKm: options?.maxDetourKm,
+  const candidats = selectCandidatePairs(validStages, validEnseignants, {
+    maxCandidatsParStage: maxCandidats,
+    maxCandidatsParEnseignant: options?.maxCandidatsParEnseignant ?? 10,
+    maxDistanceKm,
+    collegeGeo: options?.collegeGeo,
+    maxDetourKm: options?.maxDetourKm,
+  });
+  for (const { stage, enseignant } of candidats) {
+    pairsToCompute.push({
+      stageId: stage.stageId,
+      enseignantId: enseignant.enseignantId,
+      from: enseignant.homeGeo!,
+      to: stage.geo!,
     });
-
-    for (const ens of candidats) {
-      pairsToCompute.push({
-        stageId: stage.stageId,
-        enseignantId: ens.enseignantId,
-        from: ens.homeGeo!,
-        to: stage.geo!,
-      });
-    }
   }
   
   // Résultat
