@@ -49,7 +49,7 @@ export {
 export type { Contrainte, CreneauHoraire, EmploiDuTemps, Eleve } from './eleve';
 
 // ============ ENSEIGNANT ============
-export type { HeuresParNiveau, Enseignant } from './enseignant';
+export type { HeuresParNiveau, Enseignant, EnseignantEdt, EnseignantSelection } from './enseignant';
 
 // ============ AFFECTATION ============
 export type {

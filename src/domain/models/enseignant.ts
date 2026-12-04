@@ -3,12 +3,32 @@
 // ============================================================
 
 import type { EmploiDuTemps } from './eleve';
+import type { FiltreEnseignants } from '../enseignantFiltre';
 
 export interface HeuresParNiveau {
   '6e': number;
   '5e': number;
   '4e': number;
   '3e': number;
+}
+
+/**
+ * Ce que l'on retient d'un emploi du temps : les demi-journées où
+ * l'enseignant a cours (semaines A et B), les niveaux et classes vus.
+ * Seuls les cours de l'emploi du temps normal comptent (pas les
+ * remplacements ni les cours exceptionnels de la semaine relevée).
+ */
+export interface EnseignantEdt {
+  /** Identifiants de demi-journées (« lundi_matin »…), semaine A. */
+  semaineA: string[];
+  /** Identifiants de demi-journées, semaine B. */
+  semaineB: string[];
+  /** Niveaux où l'enseignant a cours (classes et groupes). */
+  niveaux: Array<'6e' | '5e' | '4e' | '3e'>;
+  /** Classes entières où l'enseignant a cours (« 4C »). */
+  classes: string[];
+  /** Date du relevé (AAAA-MM-JJ). */
+  releveLe?: string;
 }
 
 export interface Enseignant {
@@ -48,6 +68,9 @@ export interface Enseignant {
   // Demi-journées d'indisponibilité (ex: ['lundi_matin', 'mercredi_aprem'])
   indisponibilites?: string[];
 
+  /** Emploi du temps relevé dans Pronote (import « Emploi du temps »). */
+  edt?: EnseignantEdt;
+
   tags: string[];
 
   // Champs personnalisés (colonnes dynamiques)
@@ -57,6 +80,19 @@ export interface Enseignant {
   emploiDuTemps?: EmploiDuTemps;
 
   // Timestamps
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+/**
+ * Sélection d'enseignants enregistrée sous un nom (« Tuteurs de stage »,
+ * « Jurys du lundi »). Ce sont les critères qui sont gardés, pas une liste
+ * figée : rappliquée plus tard, elle tient compte des fiches modifiées.
+ */
+export interface EnseignantSelection {
+  id: string;
+  nom: string;
+  filtre: FiltreEnseignants;
   createdAt: Date;
   updatedAt: Date;
 }

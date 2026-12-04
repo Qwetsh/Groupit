@@ -22,6 +22,7 @@ import {
 import { useScenarioArchiveStore } from '../../stores/scenarioArchiveStore';
 import type { Enseignant } from '../../domain/models';
 import type { EnseignantHistoryEntry } from '../../infrastructure/repositories/scenarioArchiveRepository';
+import { EnseignantEdtSection } from './EnseignantEdtSection';
 import './EnseignantProfileDrawer.css';
 
 // Palette de couleurs par matière (teintes foncées : initiales blanches lisibles, 4,5:1 minimum) (cohérent avec EnseignantsPage)
@@ -385,6 +386,9 @@ export function EnseignantProfileDrawer({
                   )}
                 </section>
               ) : null}
+
+              {/* Section Emploi du temps (relevé importé) */}
+              {enseignant.edt && <EnseignantEdtSection edt={enseignant.edt} />}
 
               {/* Section Indisponibilités - grille visuelle */}
               <section className="info-section">
