@@ -14,6 +14,7 @@ import { parseAddress, type ParsedAddress } from '../infrastructure/geo/addressP
 import {
   readStageWorkbook,
   classeKey,
+  splitPersonName,
   type SheetGrid,
   type MergeRange,
   type ColumnAssignment,
@@ -76,7 +77,9 @@ export type MatchMethod =
   | 'exact_normalized'
   | 'inverted_order'
   | 'full_name_split'
-  | 'approximate';
+  | 'approximate'
+  /** Élève absent de la liste, créé à partir de la ligne du fichier. */
+  | 'created';
 
 export interface StageImportResult {
   matched: MatchedStageRow[];
@@ -605,6 +608,66 @@ export function convertMatchedRowsToStageData(
     }
     return data;
   });
+}
+
+// ============================================================
+// ÉLÈVES ABSENTS DE LA LISTE : CRÉATION
+// ============================================================
+
+/** Fiche d'un élève à créer, modifiable avant validation. */
+export interface NewEleveDraft {
+  nom: string;
+  prenom: string;
+  classe: string;
+}
+
+/**
+ * Fiche proposée pour un élève non trouvé, d'après sa ligne du fichier.
+ * Un nom complet que les majuscules ne permettent pas de couper est laissé
+ * entier dans « nom » : l'utilisateur le corrige avant de valider.
+ */
+export function draftEleveFromRow(row: StageImportRow): NewEleveDraft {
+  let nom = row.nom.trim();
+  let prenom = row.prenom.trim();
+  if (!nom && !prenom && row.nomComplet) {
+    const split = splitPersonName(row.nomComplet);
+    nom = split?.nom ?? row.nomComplet.trim();
+    prenom = split?.prenom ?? '';
+  }
+  return { nom, prenom, classe: (row.classe ?? '').trim() };
+}
+
+/** Ce qui manque pour créer l'élève ; vide si la fiche est complète. */
+export function draftProblems(draft: NewEleveDraft): string[] {
+  const problems: string[] = [];
+  if (!draft.nom.trim()) problems.push('nom');
+  if (!draft.classe.trim()) problems.push('classe');
+  return problems;
+}
+
+/** Données d'un nouvel élève (format attendu par le store des élèves). */
+export function eleveFromDraft(draft: NewEleveDraft): Omit<Eleve, 'id' | 'createdAt' | 'updatedAt'> {
+  return {
+    nom: draft.nom.trim(),
+    prenom: draft.prenom.trim(),
+    classe: draft.classe.trim(),
+    options: [],
+    tags: [],
+    contraintes: [],
+  };
+}
+
+/** Rattache la ligne du fichier à l'élève qui vient d'être créé pour elle. */
+export function matchRowToCreatedEleve(row: StageImportRow, eleve: Eleve): MatchedStageRow {
+  return {
+    ...row,
+    eleveId: eleve.id,
+    eleveNom: eleve.nom,
+    elevePrenom: eleve.prenom || '',
+    eleveClasse: eleve.classe || '',
+    matchScore: 1,
+    matchMethod: 'created',
+  };
 }
 
 /** Résout manuellement un cas ambigu en sélectionnant un candidat. */

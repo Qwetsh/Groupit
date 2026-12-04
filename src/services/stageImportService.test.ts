@@ -7,6 +7,10 @@ import {
   importStagesFromFile,
   matchStageRowsWithEleves,
   convertMatchedRowsToStageData,
+  draftEleveFromRow,
+  draftProblems,
+  eleveFromDraft,
+  matchRowToCreatedEleve,
   type StageImportRow,
   type MatchedStageRow,
 } from './stageImportService';
@@ -54,6 +58,37 @@ describe('matchStageRowsWithEleves', () => {
     const { matched, ambiguous } = matchStageRowsWithEleves([row({ nom: 'Petit' })], ELEVES);
     expect(matched).toHaveLength(0);
     expect(ambiguous[0].candidates[0].eleve.id).toBe('e3');
+  });
+});
+
+describe('création des élèves non trouvés', () => {
+  it('propose une fiche d’après la ligne du fichier', () => {
+    expect(draftEleveFromRow(row({ nom: 'ROUX', prenom: 'Hugo', classe: ' 3C ' }))).toEqual({
+      nom: 'ROUX', prenom: 'Hugo', classe: '3C',
+    });
+    expect(draftEleveFromRow(row({ nomComplet: 'LEFEBVRE Chloé Anne' }))).toEqual({
+      nom: 'LEFEBVRE', prenom: 'Chloé Anne', classe: '',
+    });
+    // Rien ne permet de couper : tout reste dans le nom, à corriger à la main.
+    expect(draftEleveFromRow(row({ nomComplet: 'chloe lefebvre' }))).toEqual({
+      nom: 'chloe lefebvre', prenom: '', classe: '',
+    });
+  });
+
+  it('exige un nom et une classe', () => {
+    expect(draftProblems({ nom: 'ROUX', prenom: '', classe: '3C' })).toEqual([]);
+    expect(draftProblems({ nom: ' ', prenom: 'Hugo', classe: '' })).toEqual(['nom', 'classe']);
+  });
+
+  it('rattache la ligne et son stage au nouvel élève', () => {
+    const draft = { nom: ' ROUX ', prenom: 'Hugo', classe: '3C' };
+    expect(eleveFromDraft(draft)).toEqual({
+      nom: 'ROUX', prenom: 'Hugo', classe: '3C', options: [], tags: [], contraintes: [],
+    });
+    const created = eleve('e9', 'ROUX', 'Hugo', '3C');
+    const matched = matchRowToCreatedEleve(row({ nom: 'ROUX', prenom: 'Hugo', entreprise: 'Mairie' }), created);
+    expect(matched).toMatchObject({ eleveId: 'e9', eleveClasse: '3C', matchMethod: 'created', entreprise: 'Mairie' });
+    expect(convertMatchedRowsToStageData([matched])[0]).toMatchObject({ eleveId: 'e9', nomEntreprise: 'Mairie' });
   });
 });
 

@@ -17,6 +17,8 @@ import {
 } from '../../../services/stageImportService';
 import { overrideKey } from '../../../services/stageSheetReader';
 import { StageImportLayoutPanel } from '../../import/StageImportLayoutPanel';
+import { UnmatchedStudentsPanel } from '../../import/UnmatchedStudentsPanel';
+import { useNewStudentsFromImport } from '../../import/useNewStudentsFromImport';
 import '../GuidedMode.css';
 
 interface StepImportStagesProps {
@@ -27,6 +29,7 @@ interface StepImportStagesProps {
 export function StepImportStages({ onNext, onBack }: StepImportStagesProps) {
   const { setGuidedImportedStages } = useUIStore();
   const eleves = useEleveStore(state => state.eleves);
+  const addEleves = useEleveStore(state => state.addEleves);
   const stages = useStageStore(state => state.stages);
   const loadStages = useStageStore(state => state.loadStages);
   const bulkUpsertStagesForEleves = useStageStore(state => state.bulkUpsertStagesForEleves);
@@ -58,6 +61,13 @@ export function StepImportStages({ onNext, onBack }: StepImportStagesProps) {
   );
 
   const canContinue = existingStages.length > 0 || importDone;
+
+  // Élèves non trouvés à ajouter comme nouveaux élèves (créés à l'import)
+  const newStudents = useNewStudentsFromImport(importResult?.unmatched);
+  const knownClasses = useMemo(
+    () => Array.from(new Set(eleves.map(e => e.classe).filter(Boolean))).sort((a, b) => a.localeCompare(b, 'fr')),
+    [eleves]
+  );
 
   // Lecture du fichier (de nouveau à chaque correction de colonne)
   const runImport = useCallback(async (file: File, overrides: Record<string, ColumnAssignment>) => {
@@ -144,6 +154,9 @@ export function StepImportStages({ onNext, onBack }: StepImportStagesProps) {
         }
       }
 
+      // Élèves non trouvés cochés : créés maintenant, avec leur stage
+      allMatched.push(...(await newStudents.createSelected(addEleves)));
+
       // Convert to stage data
       const stageData = convertMatchedRowsToStageData(allMatched);
 
@@ -162,7 +175,7 @@ export function StepImportStages({ onNext, onBack }: StepImportStagesProps) {
     } finally {
       setProcessing(false);
     }
-  }, [importResult, ambiguousSelections, bulkUpsertStagesForEleves, loadStages, setGuidedImportedStages, onNext]);
+  }, [importResult, ambiguousSelections, newStudents, addEleves, bulkUpsertStagesForEleves, loadStages, setGuidedImportedStages, onNext]);
 
   // Cancel import result (go back to upload zone)
   const handleCancelResult = useCallback(() => {
@@ -174,8 +187,9 @@ export function StepImportStages({ onNext, onBack }: StepImportStagesProps) {
 
   // Show import result review
   if (importResult && !importDone) {
-    const { stats, ambiguous, unmatched } = importResult;
+    const { stats, ambiguous } = importResult;
     const resolvedCount = Object.keys(ambiguousSelections).length;
+    const importCount = stats.matched + resolvedCount + newStudents.readyCount;
 
     return (
       <div className="guided-step step-import">
@@ -248,28 +262,8 @@ export function StepImportStages({ onNext, onBack }: StepImportStagesProps) {
           </div>
         )}
 
-        {/* Unmatched list */}
-        {unmatched.length > 0 && (
-          <div className="stage-unmatched-section">
-            <h3>Non trouvés</h3>
-            <div className="stage-unmatched-list">
-              {unmatched.slice(0, 10).map((um, idx) => (
-                <div key={idx} className="stage-unmatched-row">
-                  <span className="um-name">{um.nom} {um.prenom}</span>
-                  <span className="um-reason">{um.reason}</span>
-                  {um.suggestions && um.suggestions.length > 0 && (
-                    <span className="um-suggestions">
-                      Suggestions : {um.suggestions.join(', ')}
-                    </span>
-                  )}
-                </div>
-              ))}
-              {unmatched.length > 10 && (
-                <p className="um-more">... et {unmatched.length - 10} autres</p>
-              )}
-            </div>
-          </div>
-        )}
+        {/* Élèves non trouvés : à ajouter comme nouveaux élèves */}
+        <UnmatchedStudentsPanel state={newStudents} classes={knownClasses} busy={processing} />
 
         {/* Actions */}
         <div className="step-actions">
@@ -279,9 +273,11 @@ export function StepImportStages({ onNext, onBack }: StepImportStagesProps) {
           <button
             className="btn btn-primary"
             onClick={handleConfirmImport}
-            disabled={stats.matched + resolvedCount === 0 || processing}
+            disabled={importCount === 0 || processing}
           >
-            {processing ? 'Import en cours…' : `Importer ${stats.matched + resolvedCount} stage${stats.matched + resolvedCount > 1 ? 's' : ''} et continuer`}
+            {processing
+              ? 'Import en cours…'
+              : `Importer ${importCount} stage${importCount > 1 ? 's' : ''}${newStudents.readyCount > 0 ? ` (dont ${newStudents.readyCount} nouvel${newStudents.readyCount > 1 ? 's' : ''} élève${newStudents.readyCount > 1 ? 's' : ''})` : ''} et continuer`}
           </button>
         </div>
       </div>
@@ -345,7 +341,7 @@ export function StepImportStages({ onNext, onBack }: StepImportStagesProps) {
             <h3>{existingStages.length > 0 || importDone ? 'Importer un autre fichier' : 'Glissez votre fichier ici'}</h3>
             <p>ou cliquez pour sélectionner</p>
             <span className="format-hint">CSV, Excel (.xlsx, .xls)</span>
-            <span className="format-hint">Colonnes attendues : nom, prénom, entreprise, adresse (classe facultative)</span>
+            <span className="format-hint">Mise en page libre : les colonnes sont reconnues, vous pourrez vérifier avant d’importer</span>
           </>
         )}
       </div>
