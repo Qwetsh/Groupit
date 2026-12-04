@@ -52,6 +52,9 @@ export interface StageCsvExportResult {
   unassignedCsv?: string;
   filename: string;
   unassignedFilename?: string;
+  /** Lieux suivis par plusieurs enseignants : une ligne par enseignant et par lieu */
+  sharedPlacesCsv?: string;
+  sharedPlacesFilename?: string;
 }
 
 /**
@@ -95,7 +98,8 @@ export function generateStageCsv(
       'Adresse complète',
       'Ville',
       'Distance (km)',
-      'Durée estimée (min)'
+      'Durée estimée (min)',
+      'Même lieu, autre enseignant'
     );
 
     // Optionnels
@@ -127,6 +131,7 @@ export function generateStageCsv(
       row.ville,
       row.distanceKm,
       row.dureeMin,
+      row.memeLieuAutreEnseignant,
     ];
 
     if (opts.includeDistanceApproxFlag) {
@@ -172,11 +177,32 @@ export function generateStageCsv(
     unassignedFilename = `stages_non_affectes_${sanitizeFilename(data.scenarioName)}.csv`;
   }
 
+  // === FICHIER SECONDAIRE: LIEUX SUIVIS PAR PLUSIEURS ENSEIGNANTS ===
+  let sharedPlacesCsv: string | undefined;
+  let sharedPlacesFilename: string | undefined;
+  const lieux = data.lieuxPartages ?? [];
+
+  if (lieux.length > 0) {
+    const lines: string[] = [];
+    if (opts.includeHeaders) {
+      lines.push(toCsvLine(['Entreprise', 'Adresse', 'Élèves au même lieu', 'Enseignant', 'Élèves suivis'], sep));
+    }
+    for (const lieu of lieux) {
+      for (const part of lieu.parEnseignant) {
+        lines.push(toCsvLine([lieu.entreprise, lieu.adresse, lieu.nbEleves, part.enseignant, part.eleves.join(', ')], sep));
+      }
+    }
+    sharedPlacesCsv = lines.join('\n');
+    sharedPlacesFilename = `stages_lieux_partages_${sanitizeFilename(data.scenarioName)}.csv`;
+  }
+
   return {
     affectationsCsv,
     unassignedCsv,
     filename: `suivi_stages_${sanitizeFilename(data.scenarioName)}.csv`,
     unassignedFilename,
+    sharedPlacesCsv,
+    sharedPlacesFilename,
   };
 }
 
@@ -218,6 +244,12 @@ export function downloadAllStageCsv(result: StageCsvExportResult): void {
     setTimeout(() => {
       downloadCsv(result.unassignedCsv!, result.unassignedFilename!);
     }, 100);
+  }
+
+  if (result.sharedPlacesCsv && result.sharedPlacesFilename) {
+    setTimeout(() => {
+      downloadCsv(result.sharedPlacesCsv!, result.sharedPlacesFilename!);
+    }, 200);
   }
 }
 

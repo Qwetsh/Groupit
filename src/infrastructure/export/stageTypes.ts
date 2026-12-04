@@ -41,6 +41,9 @@ export interface StageExportEleveData {
   adresseStage?: string;       // alias pour adresseComplete
   isDistanceApprox: boolean;   // true si fallback ville utilisé
   geoPrecision?: 'FULL' | 'CITY' | 'TOWNHALL' | 'NONE';
+
+  /** Élèves au même lieu de stage suivis par un autre enseignant */
+  lieuPartageAvec?: Array<{ eleve: string; enseignant: string }>;
   
   // Métadonnées pour extensions futures
   metadata?: Record<string, unknown>;
@@ -88,6 +91,17 @@ export interface StageExportUnassignedData {
 }
 
 /**
+ * Lieu de stage dont les élèves sont suivis par plusieurs enseignants
+ */
+export interface StageExportSharedPlaceData {
+  entreprise: string;
+  adresse: string;
+  nbEleves: number;
+  /** La plus grosse part d'abord */
+  parEnseignant: Array<{ enseignant: string; eleves: string[] }>;
+}
+
+/**
  * Résultat complet d'export pour suivi de stage
  */
 export interface StageExportResultData {
@@ -103,6 +117,9 @@ export interface StageExportResultData {
   
   // Non affectés
   unassigned: StageExportUnassignedData[];
+
+  /** Lieux de stage suivis par plusieurs enseignants */
+  lieuxPartages?: StageExportSharedPlaceData[];
   
   // Stats globales
   stats: {
@@ -170,6 +187,8 @@ export interface StagePdfExportOptions {
   // Pages supplémentaires
   includeUnassignedPage: boolean;
   includeSummaryPage: boolean;
+  /** Page listant les lieux suivis par plusieurs enseignants (si il y en a) */
+  includeSharedPlacesPage?: boolean;
 
   // Mise en page
   orientation: 'portrait' | 'landscape';
@@ -202,7 +221,16 @@ export const DEFAULT_STAGE_PDF_OPTIONS: StagePdfExportOptions = {
   includeDistanceWarning: true,
   includeUnassignedPage: true,
   includeSummaryPage: false,
+  includeSharedPlacesPage: true,
   orientation: 'portrait',
   pageSize: 'A4',
   fontSize: 'medium',
 };
+
+/**
+ * « Emma Petit (Paul Exemple), Chloé Simon (Paul Exemple) » : élèves du même
+ * lieu suivis par un autre enseignant
+ */
+export function formatLieuPartage(autres: Array<{ eleve: string; enseignant: string }> | undefined): string {
+  return (autres ?? []).map(a => `${a.eleve} (${a.enseignant})`).join(', ');
+}

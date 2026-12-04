@@ -11,6 +11,7 @@ export {
   findSharedStagePlaces,
 } from './stageSolver';
 export type { SharedStagePlace } from './stageSolver';
+export { findSharedPlacesFromAffectations } from './sharedStagePlaces';
 export { solveCustom } from './solverCustom';
 export {
   assignTimeSlots,

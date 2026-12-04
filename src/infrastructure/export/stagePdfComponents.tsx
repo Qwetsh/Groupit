@@ -16,6 +16,7 @@ import type {
   StageExportEnseignantData,
   StageExportEleveData,
   StageExportUnassignedData,
+  StageExportSharedPlaceData,
   StagePdfExportOptions
 } from './stageTypes';
 import { LOGO_ACADEMIE_GRAND_EST, LOGO_EDUCATION_NATIONALE } from './logos';
@@ -232,6 +233,53 @@ const styles = StyleSheet.create({
     color: '#1e40af',
   },
   
+  // Lieux suivis par plusieurs enseignants
+  sharedBox: {
+    marginTop: 10,
+    padding: 8,
+    backgroundColor: '#eff6ff',
+    borderRadius: 4,
+  },
+  sharedBoxTitle: {
+    fontSize: 9,
+    fontWeight: 'bold',
+    color: '#1e40af',
+    marginBottom: 4,
+  },
+  sharedBoxLine: {
+    fontSize: 8,
+    color: '#1f2937',
+    marginBottom: 2,
+  },
+  sharedTitle: {
+    fontSize: 12,
+    fontWeight: 'bold',
+    marginBottom: 4,
+    color: '#1e40af',
+  },
+  sharedIntro: {
+    fontSize: 8,
+    color: '#6b7280',
+    marginBottom: 10,
+  },
+  sharedItem: {
+    marginBottom: 8,
+    paddingLeft: 10,
+  },
+  sharedPlace: {
+    fontSize: 9,
+    fontWeight: 'bold',
+  },
+  sharedAddress: {
+    fontSize: 8,
+    color: '#6b7280',
+    marginBottom: 2,
+  },
+  sharedPart: {
+    fontSize: 8,
+    paddingLeft: 8,
+  },
+
   // Non-affectés
   unassignedTitle: {
     fontSize: 12,
@@ -603,6 +651,29 @@ const DistanceWarning: React.FC<{ nbApprox: number }> = ({ nbApprox }) => {
   );
 };
 
+/**
+ * Élèves de l'enseignant dont le lieu de stage est aussi visité par un
+ * collègue (pour se coordonner)
+ */
+const SharedPlaceNote: React.FC<{ eleves: StageExportEleveData[] }> = ({ eleves }) => {
+  const concernes = eleves.filter(e => e.lieuPartageAvec && e.lieuPartageAvec.length > 0);
+  if (concernes.length === 0) return null;
+
+  return (
+    <View style={styles.sharedBox} wrap={false}>
+      <Text style={styles.sharedBoxTitle}>
+        Lieu de stage aussi suivi par un collègue
+      </Text>
+      {concernes.map(e => (
+        <Text key={e.eleveId} style={styles.sharedBoxLine}>
+          {e.nom} {e.prenom} ({e.entreprise}) - au même endroit :{' '}
+          {e.lieuPartageAvec!.map(a => `${a.eleve}, suivi(e) par ${a.enseignant}`).join(' ; ')}
+        </Text>
+      ))}
+    </View>
+  );
+};
+
 // ============================================================
 // PAGE ENSEIGNANT
 // ============================================================
@@ -661,6 +732,9 @@ const EnseignantPage: React.FC<EnseignantPageProps> = ({
       includeDates={options.includeDates}
     />
     
+    {/* Élèves dont le lieu est aussi suivi par un collègue */}
+    <SharedPlaceNote eleves={enseignant.eleves} />
+
     {/* Warning distances approximatives */}
     {options.includeDistanceWarning && (
       <DistanceWarning nbApprox={enseignant.nbDistancesApprox} />
@@ -721,6 +795,61 @@ const UnassignedPage: React.FC<UnassignedPageProps> = ({
       </View>
     ))}
     
+    <PageFooter scenarioName={scenarioName} />
+  </Page>
+);
+
+// ============================================================
+// PAGE LIEUX SUIVIS PAR PLUSIEURS ENSEIGNANTS
+// ============================================================
+
+interface SharedPlacesPageProps {
+  lieux: StageExportSharedPlaceData[];
+  scenarioName: string;
+  collegeName?: string;
+  dateExport: string;
+  showLogoAcademie?: boolean;
+  showLogoEducationNationale?: boolean;
+}
+
+const SharedPlacesPage: React.FC<SharedPlacesPageProps> = ({
+  lieux,
+  scenarioName,
+  collegeName,
+  dateExport,
+  showLogoAcademie,
+  showLogoEducationNationale,
+}) => (
+  <Page size="A4" style={styles.page}>
+    <PageHeader
+      scenarioName={scenarioName}
+      collegeName={collegeName}
+      dateExport={dateExport}
+      showLogoAcademie={showLogoAcademie}
+      showLogoEducationNationale={showLogoEducationNationale}
+    />
+
+    <Text style={styles.sharedTitle}>
+      Lieux de stage suivis par plusieurs enseignants ({lieux.length})
+    </Text>
+    <Text style={styles.sharedIntro}>
+      Élèves en stage au même endroit (moins de 1 km, ou même adresse) mais suivis par des enseignants différents.
+    </Text>
+
+    {lieux.map((lieu, i) => (
+      <View key={i} style={styles.sharedItem} wrap={false}>
+        <Text style={styles.sharedPlace}>
+          {lieu.entreprise} ({lieu.nbEleves} élèves)
+        </Text>
+        {lieu.adresse ? <Text style={styles.sharedAddress}>{lieu.adresse}</Text> : null}
+        {lieu.parEnseignant.map((part, j) => (
+          <Text key={j} style={styles.sharedPart}>
+            {part.enseignant} : {part.eleves.join(', ')}
+          </Text>
+        ))}
+      </View>
+    ))}
+
     <PageFooter scenarioName={scenarioName} />
   </Page>
 );
@@ -849,6 +978,18 @@ export const StageExportDocument: React.FC<StageExportDocumentProps> = ({
       />
     ))}
     
+    {/* Lieux suivis par plusieurs enseignants */}
+    {options.includeSharedPlacesPage !== false && (data.lieuxPartages ?? []).length > 0 && (
+      <SharedPlacesPage
+        lieux={data.lieuxPartages!}
+        scenarioName={data.scenarioName}
+        collegeName={options.collegeName}
+        dateExport={data.dateExport}
+        showLogoAcademie={options.showLogoAcademie}
+        showLogoEducationNationale={options.showLogoEducationNationale}
+      />
+    )}
+
     {/* Page des non-affectés (optionnelle) */}
     {options.includeUnassignedPage && data.unassigned.length > 0 && (
       <UnassignedPage
@@ -873,5 +1014,7 @@ export {
   DistanceWarning,
   EnseignantPage,
   UnassignedPage,
+  SharedPlacesPage,
+  SharedPlaceNote,
   SummaryPage,
 };

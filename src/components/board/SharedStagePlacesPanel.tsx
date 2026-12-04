@@ -8,7 +8,7 @@
 
 import { useMemo, useState } from 'react';
 import { ChevronDown, ChevronRight, MapPin } from 'lucide-react';
-import { findSharedStagePlaces, toStageGeoInfo } from '../../algorithms';
+import { findSharedPlacesFromAffectations } from '../../algorithms';
 import type { Affectation, Eleve, Enseignant, Stage } from '../../domain/models';
 
 interface SharedStagePlacesPanelProps {
@@ -22,21 +22,8 @@ export function SharedStagePlacesPanel({ stages, affectations, elevesById, ensei
   const [ouvert, setOuvert] = useState(true);
 
   const places = useMemo(() => {
-    const enseignantParEleve = new Map<string, string>();
-    for (const a of affectations) {
-      if (a.eleveId && a.enseignantId) enseignantParEleve.set(a.eleveId, a.enseignantId);
-    }
     const stageById = new Map(stages.map(s => [s.id, s]));
-    const geoInfos = stages.map(s => toStageGeoInfo({
-      id: s.id,
-      eleveId: s.eleveId,
-      adresse: s.adresse || '',
-      lat: s.lat,
-      lon: s.lon,
-      geoStatus: s.geoStatus || 'pending',
-      nomEntreprise: s.nomEntreprise,
-    }));
-    return findSharedStagePlaces(geoInfos, enseignantParEleve).map(place => ({
+    return findSharedPlacesFromAffectations(stages, affectations).map(place => ({
       place,
       stage: stageById.get(place.stages.find(s => s.nomEntreprise)?.stageId ?? place.stages[0].stageId),
     }));

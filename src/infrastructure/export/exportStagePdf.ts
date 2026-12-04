@@ -95,6 +95,7 @@ export async function generatePdfPerEnseignant(
     ...options,
     includeSummaryPage: false,
     includeUnassignedPage: false,
+    includeSharedPlacesPage: false,
   };
 
   const results: PerEnseignantPdfResult[] = [];
