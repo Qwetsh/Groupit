@@ -12,6 +12,7 @@ import type {
   EnseignantGeoInfo,
 } from '../infrastructure/geo/types';
 import { geocodeAddressWithFallback } from '../infrastructure/geo/stageGeoWorkflow';
+import { COLLEGE_GEO } from '../domain/college';
 import {
   solveStageMatching,
   toStageGeoInfo,
@@ -757,6 +758,7 @@ export function SuiviStagePage() {
         useLocalSearch: true,
         maxIterations: 500,
         clusterDistanceKm: 1,
+        collegeGeo: COLLEGE_GEO,
         verbose: true,
       });
       

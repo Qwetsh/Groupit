@@ -10,12 +10,15 @@ import type {
   Scenario 
 } from '../../domain/models';
 import { parseAddress } from '../geo/addressParser';
+import { findSharedPlacesFromAffectations } from '../../algorithms/sharedStagePlaces';
 import type { 
   StageExportResultData, 
   StageExportEnseignantData, 
   StageExportEleveData,
-  StageExportUnassignedData 
+  StageExportUnassignedData,
+  StageExportSharedPlaceData,
 } from './stageTypes';
+import { formatLieuPartage } from './stageTypes';
 
 // ============================================================
 // HELPERS
@@ -155,6 +158,37 @@ export function mapToStageExportData(
   // Élèves affectés (pour calculer les non-affectés)
   const elevesAffectes = new Set(affectations.map(a => a.eleveId));
 
+  // ========== LIEUX SUIVIS PAR PLUSIEURS ENSEIGNANTS ==========
+  const nomEleve = (id: string) => {
+    const e = eleveMap.get(id);
+    return e ? `${e.prenom} ${e.nom}` : 'Élève inconnu';
+  };
+  const nomEnseignant = (id: string) => {
+    const e = enseignantMap.get(id);
+    return e ? `${e.prenom} ${e.nom}` : 'Enseignant inconnu';
+  };
+  const stageById = new Map(stages.map(s => [s.id, s]));
+  const lieuxPartages: StageExportSharedPlaceData[] = [];
+  const autresAuMemeLieu = new Map<string, Array<{ eleve: string; enseignant: string }>>();
+  for (const place of findSharedPlacesFromAffectations(stages, affectations)) {
+    const ref = stageById.get(place.stages.find(s => s.nomEntreprise)?.stageId ?? place.stages[0].stageId);
+    lieuxPartages.push({
+      entreprise: ref?.nomEntreprise || 'Entreprise non renseignée',
+      adresse: ref ? buildAdresseComplete(ref) : '',
+      nbEleves: place.stages.length,
+      parEnseignant: place.parEnseignant.map(part => ({
+        enseignant: nomEnseignant(part.enseignantId),
+        eleves: part.stages.map(s => nomEleve(s.eleveId)),
+      })),
+    });
+    for (const part of place.parEnseignant) {
+      const autres = place.parEnseignant
+        .filter(p => p !== part)
+        .flatMap(p => p.stages.map(s => ({ eleve: nomEleve(s.eleveId), enseignant: nomEnseignant(p.enseignantId) })));
+      for (const s of part.stages) autresAuMemeLieu.set(s.eleveId, autres);
+    }
+  }
+
   // ========== ENSEIGNANTS AVEC ÉLÈVES ==========
   const exportEnseignants: StageExportEnseignantData[] = [];
   
@@ -229,6 +263,7 @@ export function mapToStageExportData(
         dureeEstimeeMin: estimateDuree(distanceKm),
         isDistanceApprox: isApprox,
         geoPrecision: stage?.geoPrecision,
+        lieuPartageAvec: autresAuMemeLieu.get(eleve.id),
       };
 
       exportEleves.push(exportEleve);
@@ -324,6 +359,7 @@ export function mapToStageExportData(
     
     enseignants: exportEnseignants,
     unassigned,
+    lieuxPartages,
     
     stats: {
       totalStages,
@@ -397,7 +433,9 @@ export interface FlatStageRow {
   tuteurEmail: string;
   tuteurTel: string;
   secteur: string;
+  memeLieuAutreEnseignant: string;
 }
+
 
 /**
  * Aplatit les données hiérarchiques en lignes CSV
@@ -432,6 +470,7 @@ export function flattenStageDataForCsv(data: StageExportResultData): FlatStageRo
         tuteurEmail: eleve.tuteurEmail || '',
         tuteurTel: eleve.tuteurTel || '',
         secteur: eleve.secteurActivite || '',
+        memeLieuAutreEnseignant: formatLieuPartage(eleve.lieuPartageAvec),
       });
     }
   }

@@ -1,6 +1,22 @@
 // ============================================================
 // STAGE MATCHING SOLVER - Algorithme d'affectation de stages
 // ============================================================
+//
+// Principe :
+// 1. Les stages à moins de `clusterDistanceKm` les uns des autres forment un
+//    groupe (même entreprise, même zone d'activité). Un groupe va à un seul
+//    enseignant ; il n'est scindé que si aucun enseignant ne peut le prendre
+//    en entier, et alors en un minimum de morceaux.
+// 2. Si la position du collège est connue, le trajet compté est le DÉTOUR :
+//    collège → stage → domicile, moins le trajet direct collège → domicile.
+//    Un stage situé sur la route d'un enseignant ne lui coûte presque rien,
+//    même s'il est loin de chez lui.
+// 3. Un enseignant qui visite déjà un stage à proximité (`tourneeDistanceKm`)
+//    est favorisé pour les stages voisins : on évite d'envoyer deux
+//    enseignants dans la même zone.
+// 4. Glouton (groupes les plus contraints d'abord), puis recherche locale qui
+//    déplace des groupes entiers, puis replis (direction du domicile, puis
+//    équilibrage) pour les stages restants.
 
 import type {
   StageGeoInfo,
@@ -9,29 +25,50 @@ import type {
   StageAffectationResult,
   StageMatchingResult,
   StageMatchingOptions,
+  GeoPoint,
 } from '../infrastructure/geo/types';
-import { DEFAULT_STAGE_MATCHING_OPTIONS, toGeoStatus, toExclusionType } from '../infrastructure/geo/types';
-import { buildRoutePairsMap, getRoutePair } from '../infrastructure/geo';
+import { DEFAULT_STAGE_MATCHING_OPTIONS, toGeoStatus, parseExclusionType } from '../infrastructure/geo/types';
+import { buildRoutePairsMap, getRoutePair, estimateRoute, estimateDetourKm, normalizeAddress } from '../infrastructure/geo';
 
 // ============================================================
 // TYPES INTERNES
 // ============================================================
 
-interface CandidateScore {
-  enseignantId: string;
-  stageId: string;
-  durationMin: number;
-  distanceKm: number;
-  loadPenalty: number;
-  totalScore: number;
-  isValid: boolean;
-  invalidReason?: string;
+interface Detour {
+  detourMin: number;
+  detourKm: number;
 }
 
 interface SolverState {
-  affectations: Map<string, string>; // stageId -> enseignantId
-  loads: Map<string, number>;        // enseignantId -> count
-  totalCost: number;
+  affectations: Map<string, string>;      // stageId -> enseignantId
+  loads: Map<string, number>;             // enseignantId -> nombre de stages
+  byTeacher: Map<string, Set<string>>;    // enseignantId -> stageIds
+}
+
+interface StageCluster {
+  id: string;                    // = stageId du représentant
+  stages: StageGeoInfo[];
+  representative: StageGeoInfo;  // Stage utilisé pour trier les groupes
+}
+
+interface SolverContext {
+  opts: StageMatchingOptions;
+  enseignants: EnseignantGeoInfo[];
+  ensById: Map<string, EnseignantGeoInfo>;
+  pairsMap: Map<string, TeacherStagePair>;
+  detourCache: Map<string, Detour | null>;
+  clusters: StageCluster[];
+  clusterOf: Map<string, StageCluster>;
+  targetLoads: Map<string, number>;
+  avgLoad: number;
+  /** Nombre minimum de stages par enseignant (protégé par la recherche locale) */
+  minLoads: Map<string, number>;
+  /**
+   * Le minimum n'est protégé qu'une fois imposé par `enforceMinimumLoads` :
+   * avant, il figerait les unités mal placées chez un enseignant encore sous
+   * son minimum.
+   */
+  minActive: boolean;
 }
 
 // ============================================================
@@ -80,6 +117,10 @@ function calculateDistanceKm(
   return R * c;
 }
 
+function distanceBetween(a: GeoPoint, b: GeoPoint): number {
+  return calculateDistanceKm(a.lat, a.lon, b.lat, b.lon);
+}
+
 /**
  * Vérifie si un stage est dans le cône directionnel depuis le collège vers le domicile de l'enseignant
  * @param collegeGeo Position du collège
@@ -88,24 +129,20 @@ function calculateDistanceKm(
  * @param maxAngleDeg Demi-angle du cône (ex: 45° pour un cône de 90°)
  */
 function isInDirectionalCone(
-  collegeGeo: { lat: number; lon: number },
-  enseignantGeo: { lat: number; lon: number },
-  stageGeo: { lat: number; lon: number },
+  collegeGeo: GeoPoint,
+  enseignantGeo: GeoPoint,
+  stageGeo: GeoPoint,
   maxAngleDeg: number
 ): boolean {
-  // Calculer le bearing collège → enseignant (direction de référence)
   const bearingToEnseignant = calculateBearing(
     collegeGeo.lat, collegeGeo.lon,
     enseignantGeo.lat, enseignantGeo.lon
   );
-
-  // Calculer le bearing collège → stage
   const bearingToStage = calculateBearing(
     collegeGeo.lat, collegeGeo.lon,
     stageGeo.lat, stageGeo.lon
   );
 
-  // Calculer la différence d'angle (prendre le plus petit angle)
   let angleDiff = Math.abs(bearingToEnseignant - bearingToStage);
   if (angleDiff > 180) {
     angleDiff = 360 - angleDiff;
@@ -115,7 +152,7 @@ function isInDirectionalCone(
 }
 
 // ============================================================
-// HELPERS
+// HELPERS MÉTIER
 // ============================================================
 
 /**
@@ -165,12 +202,10 @@ function isEleveOptionCompatible(
   eleveOptions: string[] | undefined,
   enseignantMatiere: string | undefined
 ): { compatible: boolean; reason?: string } {
-  // Si la matière n'est pas une option, pas de contrainte
   if (!isMatiereOption(enseignantMatiere)) {
     return { compatible: true };
   }
 
-  // Si l'enseignant enseigne une option, l'élève doit l'avoir
   if (!eleveOptions || eleveOptions.length === 0) {
     return {
       compatible: false,
@@ -178,7 +213,6 @@ function isEleveOptionCompatible(
     };
   }
 
-  // Vérifier si l'élève a l'option correspondante
   const matiereNormalized = enseignantMatiere!.toLowerCase();
   const hasOption = eleveOptions.some(opt =>
     opt.toLowerCase().includes(matiereNormalized) ||
@@ -196,13 +230,115 @@ function isEleveOptionCompatible(
 }
 
 // ============================================================
+// TRAJETS ET DÉTOUR
+// ============================================================
+
+/**
+ * Trajet enseignant → stage. Un stage d'un groupe sans trajet calculé pour cet
+ * enseignant reprend celui d'un autre stage du groupe (moins de 1 km d'écart),
+ * le représentant d'abord : les candidats sont choisis stage par stage, un
+ * enseignant peut donc n'avoir de trajet que vers une partie du groupe.
+ */
+function pairFor(ctx: SolverContext, stage: StageGeoInfo, ensId: string): TeacherStagePair | null {
+  const own = getRoutePair(ctx.pairsMap, stage.stageId, ensId);
+  if (own) return own;
+  const cluster = ctx.clusterOf.get(stage.stageId);
+  if (!cluster) return null;
+  const rep = getRoutePair(ctx.pairsMap, cluster.representative.stageId, ensId);
+  if (rep) return rep;
+  for (const sibling of cluster.stages) {
+    const p = getRoutePair(ctx.pairsMap, sibling.stageId, ensId);
+    if (p) return p;
+  }
+  return null;
+}
+
+/**
+ * Position d'un stage, ou celle de son groupe s'il n'a pas été géocodé mais
+ * partage l'adresse d'un stage localisé.
+ */
+function clusterGeo(ctx: SolverContext, stage: StageGeoInfo): GeoPoint | undefined {
+  return stage.geo ?? ctx.clusterOf.get(stage.stageId)?.stages.find(s => s.geo)?.geo;
+}
+
+/**
+ * Détour pour passer par le stage sur le trajet collège → domicile :
+ * (collège → stage) + (stage → domicile) − (collège → domicile).
+ * Indéfini si le collège, le stage ou le domicile n'est pas localisé.
+ */
+function detourFor(
+  ctx: SolverContext,
+  stage: StageGeoInfo,
+  ens: EnseignantGeoInfo,
+  pair: TeacherStagePair
+): Detour | undefined {
+  const key = `${stage.stageId}:${ens.enseignantId}`;
+  const cached = ctx.detourCache.get(key);
+  if (cached !== undefined) return cached ?? undefined;
+
+  const college = ctx.opts.collegeGeo;
+  // Un stage sans coordonnées regroupé par adresse prend celles de son groupe
+  const located = stage.geo ? stage : ctx.clusterOf.get(stage.stageId)?.stages.find(s => s.geo);
+  let detour: Detour | null = null;
+  if (college && located?.geo && ens.homeGeo) {
+    // Les trois branches viennent de la même source : un trajet routier
+    // combiné à des estimations à vol d'oiseau fausserait le détour.
+    const real = !!located.collegeRoute && !located.collegeRoute.estimated
+      && !!ens.collegeRoute && !ens.collegeRoute.estimated
+      && !pair.estimated;
+    const collegeStage = real ? located.collegeRoute! : estimateRoute(college, located.geo);
+    const collegeHome = real ? ens.collegeRoute! : estimateRoute(college, ens.homeGeo);
+    const homeStage = real ? pair : estimateRoute(ens.homeGeo, located.geo);
+    detour = {
+      detourMin: Math.max(0, collegeStage.durationMin + homeStage.durationMin - collegeHome.durationMin),
+      detourKm: Math.max(0, collegeStage.distanceKm + homeStage.distanceKm - collegeHome.distanceKm),
+    };
+  }
+  ctx.detourCache.set(key, detour);
+  return detour ?? undefined;
+}
+
+/**
+ * Un trajet est acceptable s'il respecte les limites domicile → stage,
+ * OU si le stage est sur la route du collège (détour sous `detourMaxMin`).
+ */
+function isWithinTravelLimits(
+  pair: TeacherStagePair,
+  detour: Detour | undefined,
+  options: StageMatchingOptions
+): boolean {
+  const homeOk =
+    !(options.dureeMaxMin && pair.durationMin > options.dureeMaxMin) &&
+    !(options.distanceMaxKm && pair.distanceKm > options.distanceMaxKm);
+  if (homeOk) return true;
+  return !!detour && options.detourMaxMin !== undefined && detour.detourMin <= options.detourMaxMin;
+}
+
+// ============================================================
 // SCORING
 // ============================================================
 
 interface ScoringContext {
   isEleveEnCours?: boolean;
   isProfPrincipal?: boolean;
-  targetLoad?: number; // Charge cible pondérée par heures (si activé)
+  targetLoad?: number;   // Charge cible pondérée par heures (si activé)
+  detour?: Detour;       // Détour sur le trajet collège → domicile
+  tourneeKm?: number;    // Distance au plus proche stage déjà visité par l'enseignant
+}
+
+/**
+ * Échelles du détour : score = 100 × (1 − e^(−détour / échelle)). Même pente
+ * qu'une règle linéaire sur 30 min / 25 km pour les petits détours, mais sans
+ * plafond : 35 min et 95 min ne valent jamais la même chose.
+ */
+const DETOUR_MIN_SCALE = 30;
+const DETOUR_KM_SCALE = 25;
+
+/** Pénalité de surcharge : BALANCE_OVERLOAD × (charge / cible − 1)² au-dessus de la cible */
+const BALANCE_OVERLOAD = 1000;
+
+function saturatingScore(value: number, scale: number): number {
+  return 100 * (1 - Math.exp(-Math.max(0, value) / scale));
 }
 
 /**
@@ -217,50 +353,61 @@ function computeCandidateScore(
 ): number {
   const {
     poidsDuree, poidsDistance, poidsEquilibrage,
-    poidsElevesEnCours = 0, poidsProfPrincipal = 0,
+    poidsElevesEnCours = 0, poidsProfPrincipal = 0, poidsTournee = 0,
   } = options;
-  const totalPoids = poidsDuree + poidsDistance + poidsEquilibrage + poidsElevesEnCours + poidsProfPrincipal;
+  const totalPoids = poidsDuree + poidsDistance + poidsEquilibrage
+    + poidsElevesEnCours + poidsProfPrincipal + poidsTournee;
 
   if (totalPoids === 0) return 0;
 
-  const wDuree = poidsDuree / totalPoids;
-  const wDistance = poidsDistance / totalPoids;
-  const wEquilibrage = poidsEquilibrage / totalPoids;
-  const wElevesEnCours = poidsElevesEnCours / totalPoids;
-  const wPP = poidsProfPrincipal / totalPoids;
-
-  // Score durée (normalisé sur 60 min max)
-  const scoreDuree = Math.min(pair.durationMin / 60, 1) * 100;
-
-  // Score distance (normalisé sur 50 km max)
-  const scoreDistance = Math.min(pair.distanceKm / 50, 1) * 100;
-
-  // Score équilibrage — pondéré par heures si activé
-  let scoreEquilibrage: number;
-  if (ctx.targetLoad && ctx.targetLoad > 0) {
-    // Charge relative : currentLoad / targetLoad (1.0 = parfait)
-    const relativeLoad = currentLoad / ctx.targetLoad;
-    scoreEquilibrage = Math.max(0, relativeLoad - 1) * 50;
+  // Trajet : le détour si le collège est connu, sinon le trajet domicile → stage
+  let scoreDuree: number;
+  let scoreDistance: number;
+  if (ctx.detour) {
+    scoreDuree = saturatingScore(ctx.detour.detourMin, DETOUR_MIN_SCALE);
+    scoreDistance = saturatingScore(ctx.detour.detourKm, DETOUR_KM_SCALE);
   } else {
-    const loadDiff = Math.max(0, currentLoad - avgLoad);
-    scoreEquilibrage = loadDiff * 20;
+    scoreDuree = Math.min(pair.durationMin / 60, 1) * 100;
+    scoreDistance = Math.min(pair.distanceKm / 50, 1) * 100;
   }
 
-  // Score élèves en cours (0 = bonus, 100 = neutre)
-  const scoreElevesEnCours = ctx.isEleveEnCours ? 0 : 100;
+  // Équilibrage — charge rapportée à la cible (pondérée par heures si activé) :
+  // 0 pour un enseignant sans stage, 50 à la cible. Le critère attire donc
+  // vers les moins chargés : sans cela, le détour laisserait sans stage ceux
+  // qui habitent près du collège. Au-dessus de la cible, la pénalité croît
+  // avec le carré de l'excès : chaque stage de plus coûte davantage que le
+  // précédent, ce qui retient les enseignants déjà bien servis.
+  const target = ctx.targetLoad && ctx.targetLoad > 0 ? ctx.targetLoad : avgLoad;
+  const ratio = target > 0 ? currentLoad / target : 0;
+  const scoreEquilibrage = ratio * 50 + BALANCE_OVERLOAD * Math.max(0, ratio - 1) ** 2;
 
-  // Score prof principal (0 = bonus PP de l'élève, 100 = neutre)
+  const scoreElevesEnCours = ctx.isEleveEnCours ? 0 : 100;
   const scorePP = ctx.isProfPrincipal ? 0 : 100;
 
-  return wDuree * scoreDuree
-    + wDistance * scoreDistance
-    + wEquilibrage * scoreEquilibrage
-    + wElevesEnCours * scoreElevesEnCours
-    + wPP * scorePP;
+  // Tournée : 0 si l'enseignant visite déjà un stage au même endroit, 100 si aucun à proximité
+  const rayon = options.tourneeDistanceKm || 3;
+  const scoreTournee = ctx.tourneeKm === undefined ? 100 : Math.min(ctx.tourneeKm / rayon, 1) * 100;
+
+  return (poidsDuree * scoreDuree
+    + poidsDistance * scoreDistance
+    + poidsEquilibrage * scoreEquilibrage
+    + poidsElevesEnCours * scoreElevesEnCours
+    + poidsProfPrincipal * scorePP
+    + poidsTournee * scoreTournee) / totalPoids;
+}
+
+/** « 3e A », « 3ème A », « 3A » et « 3 a » désignent la même classe */
+function normalizeClasse(classe: string): string {
+  return classe
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[̀-ͯ]/g, '')
+    .replace(/[^a-z0-9]/g, '')
+    .replace(/^(\d+)(?:eme|e)(?=[a-z0-9]+$)/, '$1');
 }
 
 /**
- * Vérifie les exclusions déclarées par l'enseignant (élève ou zone).
+ * Vérifie les exclusions déclarées par l'enseignant (classe, élève ou zone).
  *
  * Une exclusion n'est jamais relâchée : elle s'applique aussi aux affectations
  * de repli, contrairement aux limites de trajet.
@@ -272,11 +419,15 @@ function checkExclusions(
   if (!enseignant.exclusions) return { valid: true };
 
   for (const exclusion of enseignant.exclusions) {
+    if (exclusion.type === 'classe' && stage.eleveClasse
+      && normalizeClasse(exclusion.value) === normalizeClasse(stage.eleveClasse)) {
+      return { valid: false, reason: `Exclusion classe: ${exclusion.value}` };
+    }
+
     if (exclusion.type === 'eleve' && exclusion.value === stage.eleveId) {
       return { valid: false, reason: `Exclusion élève: ${exclusion.reason || 'Non spécifié'}` };
     }
 
-    // Exclusion par secteur (basé sur l'adresse ou le code postal)
     if (exclusion.type === 'secteur' || exclusion.type === 'zone') {
       const addr = stage.address.toLowerCase();
       if (addr.includes(exclusion.value.toLowerCase())) {
@@ -298,93 +449,89 @@ function isEligibleForFallback(enseignant: EnseignantGeoInfo, stage: StageGeoInf
 }
 
 /**
- * Indique si un trajet connu dépasse les limites configurées.
- */
-function exceedsTravelLimits(pair: TeacherStagePair, options: StageMatchingOptions): boolean {
-  if (options.dureeMaxMin && pair.durationMin > options.dureeMaxMin) return true;
-  if (options.distanceMaxKm && pair.distanceKm > options.distanceMaxKm) return true;
-  return false;
-}
-
-/**
  * Vérifie si un enseignant peut prendre un stage (contraintes dures)
  */
 function checkHardConstraints(
   enseignant: EnseignantGeoInfo,
   stage: StageGeoInfo,
   pair: TeacherStagePair,
+  detour: Detour | undefined,
   currentLoad: number,
   options: StageMatchingOptions
 ): { valid: boolean; reason?: string } {
-  // Capacité max
   if (currentLoad >= enseignant.capacityMax) {
     return { valid: false, reason: 'Capacité maximale atteinte' };
   }
 
-  // Durée max
-  if (options.dureeMaxMin && pair.durationMin > options.dureeMaxMin) {
-    return { valid: false, reason: `Trajet trop long (${Math.round(pair.durationMin)} min > ${options.dureeMaxMin} min)` };
-  }
-
-  // Distance max
-  if (options.distanceMaxKm && pair.distanceKm > options.distanceMaxKm) {
+  if (!isWithinTravelLimits(pair, detour, options)) {
+    if (options.dureeMaxMin && pair.durationMin > options.dureeMaxMin) {
+      return { valid: false, reason: `Trajet trop long (${Math.round(pair.durationMin)} min > ${options.dureeMaxMin} min)` };
+    }
     return { valid: false, reason: `Distance trop grande (${Math.round(pair.distanceKm)} km > ${options.distanceMaxKm} km)` };
   }
 
-  // Vérification option/matière (un prof de langue ne peut encadrer que ses élèves)
   const optionCheck = isEleveOptionCompatible(stage.eleveOptions, enseignant.matierePrincipale);
   if (!optionCheck.compatible) {
     return { valid: false, reason: optionCheck.reason };
   }
 
-  // Exclusions
   return checkExclusions(enseignant, stage);
 }
 
 // ============================================================
-// CLUSTERING - Regrouper les stages proches (<1km)
+// GROUPES - Stages au même endroit (< clusterDistanceKm)
 // ============================================================
 
-interface StageCluster {
-  id: string;            // ID du cluster (= stageId du représentant)
-  stages: StageGeoInfo[];
-  representative: StageGeoInfo; // Stage utilisé pour le scoring
+/** Adresse comparable : casse, accents, ponctuation et espaces ignorés */
+function addressKey(address: string | undefined): string {
+  return normalizeAddress(address ?? '').replace(/[,-]/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
 /**
- * Regroupe les stages géographiquement proches (< clusterDistanceKm).
- * Les stages d'un même cluster seront affectés au même enseignant.
+ * Regroupe les stages géographiquement proches (< clusterDistanceKm du
+ * représentant). Un stage sans coordonnées rejoint le groupe d'un stage à la
+ * même adresse (normalisée), localisé ou non : deux élèves au même endroit
+ * restent chez le même enseignant même si le géocodage a échoué.
  */
 function buildClusters(stages: StageGeoInfo[], maxDistanceKm: number): StageCluster[] {
   const clusters: StageCluster[] = [];
   const assigned = new Set<string>();
 
   for (const stage of stages) {
-    if (assigned.has(stage.stageId)) continue;
+    if (assigned.has(stage.stageId) || !stage.geo) continue;
 
     const cluster: StageGeoInfo[] = [stage];
     assigned.add(stage.stageId);
-
-    // Chercher les stages proches pas encore assignés
-    if (stage.geo) {
-      for (const other of stages) {
-        if (assigned.has(other.stageId) || !other.geo) continue;
-        const dist = calculateDistanceKm(
-          stage.geo.lat, stage.geo.lon,
-          other.geo.lat, other.geo.lon
-        );
-        if (dist <= maxDistanceKm) {
-          cluster.push(other);
-          assigned.add(other.stageId);
-        }
+    for (const other of stages) {
+      if (assigned.has(other.stageId) || !other.geo) continue;
+      if (distanceBetween(stage.geo, other.geo) <= maxDistanceKm) {
+        cluster.push(other);
+        assigned.add(other.stageId);
       }
     }
+    clusters.push({ id: stage.stageId, stages: cluster, representative: stage });
+  }
 
-    clusters.push({
-      id: stage.stageId,
-      stages: cluster,
-      representative: stage,
-    });
+  const byAddress = new Map<string, StageCluster>();
+  for (const cluster of clusters) {
+    for (const s of cluster.stages) {
+      const key = addressKey(s.address);
+      if (key && !byAddress.has(key)) byAddress.set(key, cluster);
+    }
+  }
+
+  for (const stage of stages) {
+    if (assigned.has(stage.stageId)) continue;
+    assigned.add(stage.stageId);
+    const key = addressKey(stage.address);
+    const existing = key ? byAddress.get(key) : undefined;
+    if (existing) {
+      existing.stages.push(stage);
+      continue;
+    }
+    const cluster: StageCluster = { id: stage.stageId, stages: [stage], representative: stage };
+    clusters.push(cluster);
+    if (key) byAddress.set(key, cluster);
   }
 
   return clusters;
@@ -411,166 +558,272 @@ function computeTargetLoads(
     return targets;
   }
 
-  // Heures totales
   const totalHours = enseignants.reduce((sum, e) => sum + (e.heures3e || 1), 0);
   for (const e of enseignants) {
     const hours = e.heures3e || 1;
-    const target = (hours / totalHours) * totalStages;
-    targets.set(e.enseignantId, target);
+    targets.set(e.enseignantId, (hours / totalHours) * totalStages);
   }
   return targets;
 }
 
 // ============================================================
-// ALGORITHME GLOUTON (avec clustering)
+// ÉTAT : AFFECTER / RETIRER
 // ============================================================
 
-/**
- * Construit le contexte de scoring pour un enseignant/stage donné
- */
-function buildScoringCtx(
-  stage: StageGeoInfo,
-  ens: EnseignantGeoInfo,
-  targetLoads: Map<string, number>,
-  options: StageMatchingOptions
-): ScoringContext {
-  const isEleveEnCours = isEleveEnCoursForEnseignant(stage.eleveClasse, ens.classesEnCharge);
-  const isProfPrincipal = !!(ens.estProfPrincipal && ens.classePP && stage.eleveClasse === ens.classePP);
-  return {
-    isEleveEnCours,
-    isProfPrincipal,
-    targetLoad: options.equilibrageWeightByHours ? targetLoads.get(ens.enseignantId) : undefined,
-  };
-}
-
-/**
- * Affectation gloutonne par clusters: chaque cluster est affecté au même enseignant
- */
-function greedyAssignment(
-  stages: StageGeoInfo[],
-  enseignants: EnseignantGeoInfo[],
-  pairsMap: Map<string, TeacherStagePair>,
-  options: StageMatchingOptions
-): SolverState {
-  const state: SolverState = {
-    affectations: new Map(),
-    loads: new Map(),
-    totalCost: 0,
-  };
-
+function createState(enseignants: EnseignantGeoInfo[]): SolverState {
+  const state: SolverState = { affectations: new Map(), loads: new Map(), byTeacher: new Map() };
   for (const ens of enseignants) {
     state.loads.set(ens.enseignantId, 0);
+    state.byTeacher.set(ens.enseignantId, new Set());
   }
-
-  const avgLoad = enseignants.length > 0 ? stages.length / enseignants.length : 0;
-  const targetLoads = computeTargetLoads(enseignants, stages.length, !!options.equilibrageWeightByHours);
-  const clusterDist = options.clusterDistanceKm ?? 1;
-
-  // Construire les clusters
-  const clusters = buildClusters(stages, clusterDist);
-
-  if (options.verbose && clusters.length < stages.length) {
-    console.log(`[StageSolver] Clustering: ${stages.length} stages → ${clusters.length} clusters (distance < ${clusterDist}km)`);
-  }
-
-  // Pré-calculer le nombre de candidats par cluster (basé sur le représentant)
-  const candidateCountByCluster = new Map<string, number>();
-  for (const cluster of clusters) {
-    let count = 0;
-    for (const ens of enseignants) {
-      if (pairsMap.has(`${cluster.representative.stageId}:${ens.enseignantId}`)) count++;
-    }
-    candidateCountByCluster.set(cluster.id, count);
-  }
-
-  // Trier par contrainte (clusters les plus contraints d'abord)
-  const sortedClusters = [...clusters].sort((a, b) => {
-    return (candidateCountByCluster.get(a.id) || 0) - (candidateCountByCluster.get(b.id) || 0);
-  });
-
-  for (const cluster of sortedClusters) {
-    const rep = cluster.representative;
-    let bestCandidate: CandidateScore | null = null;
-
-    for (const ens of enseignants) {
-      const pair = getRoutePair(pairsMap, rep.stageId, ens.enseignantId);
-      if (!pair) continue;
-
-      const currentLoad = state.loads.get(ens.enseignantId) || 0;
-
-      // Vérifier que l'enseignant a la capacité pour TOUT le cluster
-      if (currentLoad + cluster.stages.length > ens.capacityMax) continue;
-
-      // Vérifier contraintes dures sur le représentant
-      const constraints = checkHardConstraints(ens, rep, pair, currentLoad, options);
-      if (!constraints.valid) continue;
-
-      // Vérifier compatibilité options pour tous les stages du cluster
-      const allCompatible = cluster.stages.every(s => {
-        const optCheck = isEleveOptionCompatible(s.eleveOptions, ens.matierePrincipale);
-        return optCheck.compatible;
-      });
-      if (!allCompatible) continue;
-
-      const ctx = buildScoringCtx(rep, ens, targetLoads, options);
-      const score = computeCandidateScore(pair, currentLoad, avgLoad, options, ctx);
-
-      if (!bestCandidate || score < bestCandidate.totalScore) {
-        bestCandidate = {
-          enseignantId: ens.enseignantId,
-          stageId: rep.stageId,
-          durationMin: pair.durationMin,
-          distanceKm: pair.distanceKm,
-          loadPenalty: 0,
-          totalScore: score,
-          isValid: true,
-        };
-      }
-    }
-
-    if (bestCandidate) {
-      // Affecter TOUS les stages du cluster au même enseignant
-      for (const s of cluster.stages) {
-        state.affectations.set(s.stageId, bestCandidate.enseignantId);
-      }
-      state.loads.set(
-        bestCandidate.enseignantId,
-        (state.loads.get(bestCandidate.enseignantId) || 0) + cluster.stages.length
-      );
-      state.totalCost += bestCandidate.totalScore * cluster.stages.length;
-    }
-  }
-
   return state;
 }
 
+function assignStages(state: SolverState, stages: StageGeoInfo[], ensId: string): void {
+  const set = state.byTeacher.get(ensId) ?? new Set<string>();
+  for (const s of stages) {
+    state.affectations.set(s.stageId, ensId);
+    set.add(s.stageId);
+  }
+  state.byTeacher.set(ensId, set);
+  state.loads.set(ensId, (state.loads.get(ensId) || 0) + stages.length);
+}
+
+function unassignStages(state: SolverState, stages: StageGeoInfo[], ensId: string): void {
+  const set = state.byTeacher.get(ensId);
+  for (const s of stages) {
+    state.affectations.delete(s.stageId);
+    set?.delete(s.stageId);
+  }
+  state.loads.set(ensId, (state.loads.get(ensId) || 0) - stages.length);
+}
+
+function loadOf(state: SolverState, ensId: string): number {
+  return state.loads.get(ensId) || 0;
+}
+
 // ============================================================
-// AMÉLIORATION PAR RECHERCHE LOCALE
+// SCORE D'UNE UNITÉ (un ou plusieurs stages déplacés ensemble)
 // ============================================================
 
 /**
- * Tente d'améliorer la solution par swaps
+ * Distance entre `stage` et le plus proche des stages déjà affectés à
+ * l'enseignant (hors `exclude`). Indéfini s'il n'en a aucun de localisé.
  */
-function localSearch(
+function nearestVisitedKm(
   state: SolverState,
-  stages: StageGeoInfo[],
-  enseignants: EnseignantGeoInfo[],
-  pairsMap: Map<string, TeacherStagePair>,
-  options: StageMatchingOptions
-): SolverState {
-  const maxIterations = options.maxIterations || 50;
-  const timeoutMs = options.localSearchTimeoutMs || 3000;
+  ensId: string,
+  stage: StageGeoInfo,
+  exclude: Set<string>,
+  stageById: Map<string, StageGeoInfo>
+): number | undefined {
+  if (!stage.geo) return undefined;
+  let best: number | undefined;
+  for (const otherId of state.byTeacher.get(ensId) ?? []) {
+    if (exclude.has(otherId)) continue;
+    const other = stageById.get(otherId);
+    if (!other?.geo) continue;
+    const d = distanceBetween(stage.geo, other.geo);
+    if (best === undefined || d < best) best = d;
+  }
+  return best;
+}
+
+function buildScoringCtx(
+  ctx: SolverContext,
+  stage: StageGeoInfo,
+  ens: EnseignantGeoInfo,
+  detour: Detour | undefined,
+  tourneeKm: number | undefined
+): ScoringContext {
+  return {
+    isEleveEnCours: isEleveEnCoursForEnseignant(stage.eleveClasse, ens.classesEnCharge),
+    isProfPrincipal: !!(ens.estProfPrincipal && ens.classePP && stage.eleveClasse === ens.classePP),
+    targetLoad: ctx.opts.equilibrageWeightByHours ? ctx.targetLoads.get(ens.enseignantId) : undefined,
+    detour,
+    tourneeKm,
+  };
+}
+
+/**
+ * Score total d'une unité confiée à `ens`, sa charge hors unité valant
+ * `loadExcludingUnit`. Retourne null si l'enseignant ne peut pas prendre
+ * TOUTE l'unité (capacité, trajet, option, exclusion).
+ */
+function scoreUnit(
+  ctx: SolverContext,
+  state: SolverState,
+  ens: EnseignantGeoInfo,
+  unit: StageGeoInfo[],
+  loadExcludingUnit: number,
+  stageById: Map<string, StageGeoInfo>
+): number | null {
+  if (loadExcludingUnit + unit.length > ens.capacityMax) return null;
+
+  const exclude = new Set(unit.map(s => s.stageId));
+  let total = 0;
+  for (const stage of unit) {
+    const pair = pairFor(ctx, stage, ens.enseignantId);
+    if (!pair) return null;
+    const detour = detourFor(ctx, stage, ens, pair);
+    const constraints = checkHardConstraints(ens, stage, pair, detour, loadExcludingUnit, ctx.opts);
+    if (!constraints.valid) return null;
+
+    const tourneeKm = nearestVisitedKm(state, ens.enseignantId, stage, exclude, stageById);
+    const scoring = buildScoringCtx(ctx, stage, ens, detour, tourneeKm);
+    total += computeCandidateScore(pair, loadExcludingUnit, ctx.avgLoad, ctx.opts, scoring);
+  }
+  return total;
+}
+
+// ============================================================
+// PHASE 1 : GLOUTON PAR GROUPES
+// ============================================================
+
+/**
+ * Affecte un groupe à un seul enseignant si possible. Sinon, le scinde en
+ * un minimum de morceaux : à chaque tour, l'enseignant qui peut en prendre
+ * le plus (puis le meilleur score) prend sa part.
+ */
+function assignGroupGreedy(
+  ctx: SolverContext,
+  state: SolverState,
+  group: StageGeoInfo[],
+  stageById: Map<string, StageGeoInfo>
+): void {
+  let remaining = [...group];
+
+  while (remaining.length > 0) {
+    // 1. Un enseignant pour tout ce qui reste ?
+    let best: { ens: EnseignantGeoInfo; score: number } | null = null;
+    for (const ens of ctx.enseignants) {
+      const score = scoreUnit(ctx, state, ens, remaining, loadOf(state, ens.enseignantId), stageById);
+      if (score !== null && (!best || score < best.score)) best = { ens, score };
+    }
+    if (best) {
+      assignStages(state, remaining, best.ens.enseignantId);
+      return;
+    }
+    if (remaining.length === 1) return;
+
+    // 2. Sinon, le plus gros morceau possible
+    let bestChunk: { ens: EnseignantGeoInfo; chunk: StageGeoInfo[]; perStage: number } | null = null;
+    for (const ens of ctx.enseignants) {
+      const load = loadOf(state, ens.enseignantId);
+      const spare = ens.capacityMax - load;
+      if (spare <= 0) continue;
+      const eligible = remaining.filter(s => scoreUnit(ctx, state, ens, [s], load, stageById) !== null);
+      const chunk = eligible.slice(0, spare);
+      if (chunk.length === 0) continue;
+      const score = scoreUnit(ctx, state, ens, chunk, load, stageById);
+      if (score === null) continue;
+      const perStage = score / chunk.length;
+      if (
+        !bestChunk ||
+        chunk.length > bestChunk.chunk.length ||
+        (chunk.length === bestChunk.chunk.length && perStage < bestChunk.perStage)
+      ) {
+        bestChunk = { ens, chunk, perStage };
+      }
+    }
+    if (!bestChunk) return;
+
+    assignStages(state, bestChunk.chunk, bestChunk.ens.enseignantId);
+    const taken = new Set(bestChunk.chunk.map(s => s.stageId));
+    remaining = remaining.filter(s => !taken.has(s.stageId));
+  }
+}
+
+/**
+ * Glouton « par regret » : à chaque tour, on place le groupe qui perdrait le
+ * plus à ne pas obtenir son meilleur enseignant (écart entre le meilleur et
+ * le deuxième choix). Les groupes sans alternative passent donc avant que
+ * leur seul bon enseignant ne soit rempli par d'autres.
+ */
+function greedyAssignment(
+  ctx: SolverContext,
+  state: SolverState,
+  stageById: Map<string, StageGeoInfo>
+): void {
+  const pending = new Set(ctx.clusters);
+  const NO_ALTERNATIVE = 1e6;
+
+  while (pending.size > 0) {
+    let pick: { cluster: StageCluster; ens: EnseignantGeoInfo; regret: number } | null = null;
+    const noWholeOption: StageCluster[] = [];
+
+    for (const cluster of pending) {
+      let best: { ens: EnseignantGeoInfo; score: number } | null = null;
+      let second = Infinity;
+      for (const ens of ctx.enseignants) {
+        const score = scoreUnit(ctx, state, ens, cluster.stages, loadOf(state, ens.enseignantId), stageById);
+        if (score === null) continue;
+        if (!best || score < best.score) {
+          if (best) second = best.score;
+          best = { ens, score };
+        } else if (score < second) {
+          second = score;
+        }
+      }
+      if (!best) {
+        noWholeOption.push(cluster);
+        continue;
+      }
+      const regret = second === Infinity ? NO_ALTERNATIVE + best.score : second - best.score;
+      if (!pick || regret > pick.regret) pick = { cluster, ens: best.ens, regret };
+    }
+
+    // Groupes qu'aucun enseignant ne peut prendre en entier : on les scinde
+    // au mieux tout de suite, avant que les places ne disparaissent
+    for (const cluster of noWholeOption) {
+      assignGroupGreedy(ctx, state, cluster.stages, stageById);
+      pending.delete(cluster);
+    }
+    if (noWholeOption.length > 0) continue;
+    if (!pick) break;
+
+    assignStages(state, pick.cluster.stages, pick.ens.enseignantId);
+    pending.delete(pick.cluster);
+  }
+}
+
+// ============================================================
+// PHASE 2 : RECHERCHE LOCALE (déplacements de groupes entiers)
+// ============================================================
+
+/**
+ * Unités déplaçables : les stages d'un même groupe affectés au même enseignant.
+ */
+function currentUnits(ctx: SolverContext, state: SolverState): StageGeoInfo[][] {
+  const units: StageGeoInfo[][] = [];
+  for (const cluster of ctx.clusters) {
+    const byEns = new Map<string, StageGeoInfo[]>();
+    for (const s of cluster.stages) {
+      const ensId = state.affectations.get(s.stageId);
+      if (!ensId) continue;
+      const list = byEns.get(ensId) ?? [];
+      list.push(s);
+      byEns.set(ensId, list);
+    }
+    units.push(...byEns.values());
+  }
+  return units;
+}
+
+function localSearch(
+  ctx: SolverContext,
+  state: SolverState,
+  stageById: Map<string, StageGeoInfo>
+): void {
+  const maxIterations = ctx.opts.maxIterations || 50;
+  const timeoutMs = ctx.opts.localSearchTimeoutMs || 3000;
   const startTime = performance.now();
   let improved = true;
   let iterations = 0;
 
-  const avgLoad = enseignants.length > 0 ? stages.length / enseignants.length : 0;
-  const targetLoads = computeTargetLoads(enseignants, stages.length, !!options.equilibrageWeightByHours);
-  const ensMap = new Map(enseignants.map(e => [e.enseignantId, e]));
-
   while (improved && iterations < maxIterations) {
     if (performance.now() - startTime > timeoutMs) {
-      if (options.verbose) {
+      if (ctx.opts.verbose) {
         console.log(`[StageSolver] Local search timeout après ${iterations} itérations`);
       }
       break;
@@ -579,201 +832,550 @@ function localSearch(
     improved = false;
     iterations++;
 
-    for (const stage of stages) {
-      const currentEnsId = state.affectations.get(stage.stageId);
+    for (const unit of currentUnits(ctx, state)) {
+      const currentEnsId = state.affectations.get(unit[0].stageId);
       if (!currentEnsId) continue;
-
-      const currentPair = getRoutePair(pairsMap, stage.stageId, currentEnsId);
-      if (!currentPair) continue;
-
-      const currentEns = ensMap.get(currentEnsId);
+      const currentEns = ctx.ensById.get(currentEnsId);
       if (!currentEns) continue;
 
-      const currentLoad = state.loads.get(currentEnsId) || 0;
-      const currentCtx = buildScoringCtx(stage, currentEns, targetLoads, options);
-      const currentScore = computeCandidateScore(currentPair, currentLoad - 1, avgLoad, options, currentCtx);
+      const currentScore = scoreUnit(
+        ctx, state, currentEns, unit, loadOf(state, currentEnsId) - unit.length, stageById
+      ) ?? Infinity;
 
-      for (const ens of enseignants) {
+      for (const ens of ctx.enseignants) {
         if (ens.enseignantId === currentEnsId) continue;
+        const newScore = scoreUnit(ctx, state, ens, unit, loadOf(state, ens.enseignantId), stageById);
+        if (newScore === null) continue;
 
-        const pair = getRoutePair(pairsMap, stage.stageId, ens.enseignantId);
-        if (!pair) continue;
-
-        const newLoad = state.loads.get(ens.enseignantId) || 0;
-
-        const constraints = checkHardConstraints(ens, stage, pair, newLoad, options);
-        if (!constraints.valid) continue;
-
-        const newCtx = buildScoringCtx(stage, ens, targetLoads, options);
-        const newScore = computeCandidateScore(pair, newLoad, avgLoad, options, newCtx);
-
-        if (newScore < currentScore - 1) {
-          state.affectations.set(stage.stageId, ens.enseignantId);
-          state.loads.set(currentEnsId, currentLoad - 1);
-          state.loads.set(ens.enseignantId, newLoad + 1);
-          state.totalCost = state.totalCost - currentScore + newScore;
+        if (newScore < currentScore - 1 && keepsMinimum(ctx, state, currentEnsId, -unit.length)) {
+          unassignStages(state, unit, currentEnsId);
+          assignStages(state, unit, ens.enseignantId);
           improved = true;
           break;
         }
       }
     }
+
+    // Plus aucun déplacement utile : on essaie d'échanger deux unités entre
+    // deux enseignants (utile quand les bons enseignants sont pleins)
+    if (!improved && performance.now() - startTime <= timeoutMs) {
+      improved = trySwaps(ctx, state, stageById);
+    }
   }
 
-  if (options.verbose) {
+  if (ctx.opts.verbose) {
     console.log(`[StageSolver] Local search: ${iterations} iterations`);
   }
+}
 
-  return state;
+/**
+ * Cherche un échange améliorant entre deux unités de deux enseignants
+ * différents ; applique le premier trouvé.
+ */
+function trySwaps(
+  ctx: SolverContext,
+  state: SolverState,
+  stageById: Map<string, StageGeoInfo>
+): boolean {
+  const units = currentUnits(ctx, state);
+  const unitsByEns = new Map<string, StageGeoInfo[][]>();
+  for (const u of units) {
+    const id = state.affectations.get(u[0].stageId)!;
+    unitsByEns.set(id, [...(unitsByEns.get(id) ?? []), u]);
+  }
+
+  for (const u of units) {
+    const idA = state.affectations.get(u[0].stageId)!;
+    const ensA = ctx.ensById.get(idA);
+    if (!ensA) continue;
+
+    for (const ensB of ctx.enseignants) {
+      const idB = ensB.enseignantId;
+      if (idB === idA) continue;
+      // Filtre rapide : B doit pouvoir encadrer U (hors capacité)
+      if (scoreUnit(ctx, state, { ...ensB, capacityMax: Infinity }, u, 0, stageById) === null) continue;
+
+      for (const v of unitsByEns.get(idB) ?? []) {
+        const loadA = loadOf(state, idA);
+        const loadB = loadOf(state, idB);
+        if (loadA - u.length + v.length > ensA.capacityMax) continue;
+        if (loadB - v.length + u.length > ensB.capacityMax) continue;
+        if (!keepsMinimum(ctx, state, idA, v.length - u.length)) continue;
+        if (!keepsMinimum(ctx, state, idB, u.length - v.length)) continue;
+
+        const current =
+          (scoreUnit(ctx, state, ensA, u, loadA - u.length, stageById) ?? Infinity) +
+          (scoreUnit(ctx, state, ensB, v, loadB - v.length, stageById) ?? Infinity);
+
+        unassignStages(state, u, idA);
+        unassignStages(state, v, idB);
+        const uToB = scoreUnit(ctx, state, ensB, u, loadOf(state, idB), stageById);
+        const vToA = scoreUnit(ctx, state, ensA, v, loadOf(state, idA), stageById);
+
+        if (uToB !== null && vToA !== null && uToB + vToA < current - 1) {
+          assignStages(state, u, idB);
+          assignStages(state, v, idA);
+          return true;
+        }
+        assignStages(state, u, idA);
+        assignStages(state, v, idB);
+      }
+    }
+  }
+  return false;
 }
 
 // ============================================================
-// FALLBACK COLLÈGE - Phase 3
+// MINIMUM PAR ENSEIGNANT
 // ============================================================
 
 /**
- * Affecte les stages non affectés aux enseignants avec places restantes
- * en utilisant un cône directionnel depuis le collège vers leur domicile.
- * Priorité aux stages les plus proches du collège.
+ * Minimum de stages par enseignant : `chargeMinRatio` × sa charge cible,
+ * arrondi à l'inférieur et borné par sa capacité.
  */
-function fallbackCollegeAssignment(
-  state: SolverState,
-  stages: StageGeoInfo[],
+function computeMinLoads(
   enseignants: EnseignantGeoInfo[],
-  options: StageMatchingOptions
-): { state: SolverState; fallbackCollegeCount: number } {
-  if (!options.collegeGeo || options.fallbackCollegeActif === false) {
-    return { state, fallbackCollegeCount: 0 };
+  targetLoads: Map<string, number>,
+  ratio: number
+): Map<string, number> {
+  const mins = new Map<string, number>();
+  for (const e of enseignants) {
+    const target = targetLoads.get(e.enseignantId) ?? 0;
+    mins.set(e.enseignantId, Math.min(e.capacityMax, Math.floor(target * ratio)));
+  }
+  return mins;
+}
+
+/**
+ * Un changement de charge `delta` est accepté s'il ne fait pas passer
+ * l'enseignant sous son minimum (ou s'il y était déjà et ne descend pas).
+ */
+function keepsMinimum(ctx: SolverContext, state: SolverState, ensId: string, delta: number): boolean {
+  if (!ctx.minActive || delta >= 0) return true;
+  const min = ctx.minLoads.get(ensId) ?? 0;
+  return loadOf(state, ensId) + delta >= min;
+}
+
+/**
+ * Rééquilibrage : tant qu'un enseignant T est sous son minimum, il reprend
+ * EN ENTIER la part d'un lieu tenue par un autre enseignant A, celle dont le
+ * transfert coûte le moins (score chez T − score chez A).
+ *
+ * Si A passerait lui-même sous son minimum, il se complète en reprenant à
+ * son tour une part entière chez un troisième enseignant D (chaîne).
+ *
+ * Seules des parts entières changent de main : le nombre d'enseignants sur
+ * un lieu n'augmente jamais pour atteindre un minimum. « Un lieu = un
+ * enseignant » passe avant le minimum ; un enseignant peut donc rester sous
+ * son minimum si aucune part entière ne peut lui revenir.
+ */
+function enforceMinimumLoads(
+  ctx: SolverContext,
+  state: SolverState,
+  stageById: Map<string, StageGeoInfo>
+): number {
+  let moves = 0;
+  const stuck = new Set<string>();
+  const minOf = (id: string) => ctx.minLoads.get(id) ?? 0;
+
+  for (;;) {
+    const deficient = ctx.enseignants
+      .filter(e => !stuck.has(e.enseignantId) && loadOf(state, e.enseignantId) < minOf(e.enseignantId))
+      .sort((a, b) =>
+        (loadOf(state, a.enseignantId) - minOf(a.enseignantId)) -
+        (loadOf(state, b.enseignantId) - minOf(b.enseignantId))
+      );
+    if (deficient.length === 0) break;
+
+    const ensT = deficient[0];
+    const idT = ensT.enseignantId;
+    type Move = { unit: StageGeoInfo[]; from: string; to: string };
+    let best: { moves: Move[]; cost: number } | null = null;
+
+    const units = currentUnits(ctx, state);
+    for (const unit of units) {
+      const idA = state.affectations.get(unit[0].stageId)!;
+      if (idA === idT) continue;
+      const ensA = ctx.ensById.get(idA);
+      if (!ensA) continue;
+
+      const toT = scoreUnit(ctx, state, ensT, unit, loadOf(state, idT), stageById);
+      if (toT === null) continue;
+      const atA = scoreUnit(ctx, state, ensA, unit, loadOf(state, idA) - unit.length, stageById) ?? 0;
+      const cost = toT - atA;
+
+      if (keepsMinimum(ctx, state, idA, -unit.length)) {
+        if (!best || cost < best.cost) best = { moves: [{ unit, from: idA, to: idT }], cost };
+        continue;
+      }
+
+      // Chaîne : A cède sa part puis se complète chez un troisième enseignant
+      if (best && cost >= best.cost) continue;
+      unassignStages(state, unit, idA);
+      for (const v of units) {
+        if (v === unit) continue;
+        const idD = state.affectations.get(v[0].stageId);
+        if (!idD || idD === idA || idD === idT) continue;
+        if (loadOf(state, idA) + v.length < minOf(idA)) continue;
+        if (!keepsMinimum(ctx, state, idD, -v.length)) continue;
+        const ensD = ctx.ensById.get(idD);
+        if (!ensD) continue;
+        const toA = scoreUnit(ctx, state, ensA, v, loadOf(state, idA), stageById);
+        if (toA === null) continue;
+        const atD = scoreUnit(ctx, state, ensD, v, loadOf(state, idD) - v.length, stageById) ?? 0;
+        const chainCost = cost + toA - atD;
+        if (!best || chainCost < best.cost) {
+          best = { moves: [{ unit, from: idA, to: idT }, { unit: v, from: idD, to: idA }], cost: chainCost };
+        }
+      }
+      assignStages(state, unit, idA);
+    }
+
+    if (!best) {
+      stuck.add(idT);
+      continue;
+    }
+    for (const m of best.moves) {
+      unassignStages(state, m.unit, m.from);
+      assignStages(state, m.unit, m.to);
+    }
+    moves++;
   }
 
-  const collegeGeo = options.collegeGeo;
-  const maxAngleDeg = options.fallbackAngleMaxDeg ?? 45;
-  let fallbackCollegeCount = 0;
+  return moves;
+}
 
-  // Stages non affectés avec géolocalisation, triés par distance au collège (plus proches d'abord)
-  const unassignedStages = stages
-    .filter(s => !state.affectations.has(s.stageId) && s.geo)
-    .map(s => ({
-      stage: s,
-      distanceFromCollege: calculateDistanceKm(collegeGeo.lat, collegeGeo.lon, s.geo!.lat, s.geo!.lon),
-    }))
-    .sort((a, b) => a.distanceFromCollege - b.distanceFromCollege);
+// ============================================================
+// REGROUPER LES LIEUX ENCORE PARTAGÉS
+// ============================================================
 
-  if (unassignedStages.length === 0) {
-    return { state, fallbackCollegeCount: 0 };
+/**
+ * Un lieu partagé entre plusieurs enseignants est regroupé dès que les
+ * contraintes dures le permettent, même si le détour total augmente : « un
+ * lieu = un enseignant » est la règle prioritaire. Trois façons de retirer
+ * un enseignant du lieu, la moins coûteuse l'emporte :
+ * 1. un autre enseignant du lieu reprend sa part directement ;
+ * 2. idem, après avoir cédé à un troisième enseignant un de ses stages situé
+ *    ailleurs, pour faire de la place ;
+ * 3. un enseignant reprend le lieu en entier (deux enseignants ou plus en moins).
+ * Le minimum par enseignant reste respecté.
+ */
+function consolidatePlaces(
+  ctx: SolverContext,
+  state: SolverState,
+  stageById: Map<string, StageGeoInfo>
+): number {
+  let merges = 0;
+
+  for (const cluster of ctx.clusters) {
+    for (;;) {
+      const parts = new Map<string, StageGeoInfo[]>();
+      for (const s of cluster.stages) {
+        const id = state.affectations.get(s.stageId);
+        if (id) parts.set(id, [...(parts.get(id) ?? []), s]);
+      }
+      if (parts.size <= 1) break;
+
+      type Move = { unit: StageGeoInfo[]; from: string; to: string };
+      let best: { moves: Move[]; cost: number } | null = null;
+      const consider = (moves: Move[], cost: number) => {
+        if (!best || cost < best.cost) best = { moves, cost };
+      };
+      const scoreAt = (id: string, unit: StageGeoInfo[]) =>
+        scoreUnit(ctx, state, ctx.ensById.get(id)!, unit, loadOf(state, id) - unit.length, stageById) ?? 0;
+
+      // 1 et 2 : un enseignant du lieu reprend la part d'un autre
+      for (const [idS, partS] of parts) {
+        if (!keepsMinimum(ctx, state, idS, -partS.length)) continue;
+        const atS = scoreAt(idS, partS);
+        for (const idR of parts.keys()) {
+          if (idR === idS) continue;
+          const ensR = ctx.ensById.get(idR)!;
+          const direct = scoreUnit(ctx, state, ensR, partS, loadOf(state, idR), stageById);
+          if (direct !== null) {
+            consider([{ unit: partS, from: idS, to: idR }], direct - atS);
+            continue;
+          }
+          // Faire de la place chez R : une de ses parts ailleurs part chez C
+          const inCluster = new Set(cluster.stages.map(s => s.stageId));
+          for (const v of currentUnits(ctx, state)) {
+            if (state.affectations.get(v[0].stageId) !== idR || inCluster.has(v[0].stageId)) continue;
+            if (loadOf(state, idR) - v.length + partS.length > ensR.capacityMax) continue;
+            if (!keepsMinimum(ctx, state, idR, partS.length - v.length)) continue;
+            const atR = scoreAt(idR, v);
+            unassignStages(state, v, idR);
+            const toR = scoreUnit(ctx, state, ensR, partS, loadOf(state, idR), stageById);
+            if (toR !== null) {
+              for (const ensC of ctx.enseignants) {
+                const idC = ensC.enseignantId;
+                if (idC === idR || idC === idS) continue;
+                const toC = scoreUnit(ctx, state, ensC, v, loadOf(state, idC), stageById);
+                if (toC === null) continue;
+                consider(
+                  [{ unit: v, from: idR, to: idC }, { unit: partS, from: idS, to: idR }],
+                  toR - atS + toC - atR
+                );
+              }
+            }
+            assignStages(state, v, idR);
+          }
+        }
+      }
+
+      // 3 : un seul enseignant reprend tout le lieu
+      const all = [...parts.values()].flat();
+      if ([...parts].every(([id, part]) => keepsMinimum(ctx, state, id, -part.length))) {
+        const current = [...parts].reduce((sum, [id, part]) => sum + scoreAt(id, part), 0);
+        for (const [id, part] of parts) unassignStages(state, part, id);
+        for (const ensE of ctx.enseignants) {
+          const toE = scoreUnit(ctx, state, ensE, all, loadOf(state, ensE.enseignantId), stageById);
+          if (toE === null) continue;
+          consider(
+            [...parts].map(([id, part]) => ({ unit: part, from: id, to: ensE.enseignantId })),
+            toE - current
+          );
+        }
+        for (const [id, part] of parts) assignStages(state, part, id);
+      }
+
+      const chosen = best as { moves: Move[]; cost: number } | null;
+      if (!chosen) break;
+      // Retirer d'abord toutes les parts déplacées, puis les affecter
+      for (const m of chosen.moves) unassignStages(state, m.unit, m.from);
+      for (const m of chosen.moves) assignStages(state, m.unit, m.to);
+      merges++;
+    }
   }
 
-  if (options.verbose) {
-    console.log(`[StageSolver] Fallback collège: ${unassignedStages.length} stages non affectés`);
-  }
+  return merges;
+}
 
-  // Pour chaque stage non affecté (du plus proche au plus loin du collège)
-  for (const { stage, distanceFromCollege } of unassignedStages) {
-    // Trouver les enseignants avec places, dont le cône contient ce stage
-    const candidats = enseignants
-      .filter(e => {
-        if (!e.homeGeo) return false;
-        const currentLoad = state.loads.get(e.enseignantId) || 0;
-        if (currentLoad >= e.capacityMax) return false;
+// ============================================================
+// PLACER LES STAGES RESTÉS LIBRES (chaînes d'éjection)
+// ============================================================
 
-        // Options et exclusions restent des contraintes dures, même en repli
-        if (!isEligibleForFallback(e, stage)) return false;
+/**
+ * Trouve la place la moins coûteuse pour `unit` : directement chez un
+ * enseignant qui a de la place, ou en libérant une place chez un enseignant
+ * plein (une de ses unités part chez un troisième qui a de la place).
+ * Applique la meilleure option et retourne true, sinon false.
+ */
+function insertWithEjection(
+  ctx: SolverContext,
+  state: SolverState,
+  unit: StageGeoInfo[],
+  unitsByEns: Map<string, StageGeoInfo[][]>,
+  stageById: Map<string, StageGeoInfo>
+): boolean {
+  let best: { cost: number; apply: () => void } | null = null;
 
-        // Vérifier si dans le cône
-        return isInDirectionalCone(collegeGeo, e.homeGeo, stage.geo!, maxAngleDeg);
-      })
-      .map(e => ({
-        enseignant: e,
-        currentLoad: state.loads.get(e.enseignantId) || 0,
-        remaining: e.capacityMax - (state.loads.get(e.enseignantId) || 0),
-      }))
-      // Prioriser ceux avec le plus de places restantes
-      .sort((a, b) => b.remaining - a.remaining);
+  for (const ensB of ctx.enseignants) {
+    const idB = ensB.enseignantId;
+    if (scoreUnit(ctx, state, { ...ensB, capacityMax: Infinity }, unit, 0, stageById) === null) continue;
 
-    if (candidats.length > 0) {
-      const best = candidats[0];
-      state.affectations.set(stage.stageId, best.enseignant.enseignantId);
-      state.loads.set(best.enseignant.enseignantId, best.currentLoad + 1);
-      fallbackCollegeCount++;
+    const direct = scoreUnit(ctx, state, ensB, unit, loadOf(state, idB), stageById);
+    if (direct !== null) {
+      if (!best || direct < best.cost) best = { cost: direct, apply: () => assignStages(state, unit, idB) };
+      continue;
+    }
 
-      if (options.verbose) {
-        console.log(`[StageSolver] Fallback collège: ${stage.stageId} -> ${best.enseignant.enseignantId} (${distanceFromCollege.toFixed(1)}km du collège)`);
+    for (const v of unitsByEns.get(idB) ?? []) {
+      if (loadOf(state, idB) - v.length + unit.length > ensB.capacityMax) continue;
+      if (!keepsMinimum(ctx, state, idB, unit.length - v.length)) continue;
+      const vCurrent = scoreUnit(ctx, state, ensB, v, loadOf(state, idB) - v.length, stageById) ?? 0;
+
+      for (const ensC of ctx.enseignants) {
+        const idC = ensC.enseignantId;
+        if (idC === idB) continue;
+        const vToC = scoreUnit(ctx, state, ensC, v, loadOf(state, idC), stageById);
+        if (vToC === null) continue;
+
+        unassignStages(state, v, idB);
+        const uToB = scoreUnit(ctx, state, ensB, unit, loadOf(state, idB), stageById);
+        assignStages(state, v, idB);
+        if (uToB === null) continue;
+
+        const cost = uToB + vToC - vCurrent;
+        if (!best || cost < best.cost) {
+          best = {
+            cost,
+            apply: () => {
+              unassignStages(state, v, idB);
+              assignStages(state, v, idC);
+              assignStages(state, unit, idB);
+            },
+          };
+        }
       }
     }
   }
 
-  if (options.verbose) {
-    console.log(`[StageSolver] Fallback collège: ${fallbackCollegeCount} affectations`);
-  }
+  if (!best) return false;
+  best.apply();
+  return true;
+}
 
-  return { state, fallbackCollegeCount };
+/**
+ * Reprend les stages que le glouton n'a pas pu placer, groupe par groupe
+ * (puis stage par stage si le groupe entier ne trouve pas de place).
+ */
+function placeUnassigned(
+  ctx: SolverContext,
+  state: SolverState,
+  stageById: Map<string, StageGeoInfo>
+): number {
+  let placed = 0;
+  for (const cluster of ctx.clusters) {
+    const remaining = cluster.stages.filter(s => !state.affectations.has(s.stageId));
+    if (remaining.length === 0) continue;
+
+    const attempts = remaining.length > 1 ? [remaining, ...remaining.map(s => [s])] : [remaining];
+    for (const unit of attempts) {
+      if (unit.some(s => state.affectations.has(s.stageId))) continue;
+      const unitsByEns = new Map<string, StageGeoInfo[][]>();
+      for (const u of currentUnits(ctx, state)) {
+        const id = state.affectations.get(u[0].stageId)!;
+        unitsByEns.set(id, [...(unitsByEns.get(id) ?? []), u]);
+      }
+      if (insertWithEjection(ctx, state, unit, unitsByEns, stageById)) placed += unit.length;
+    }
+  }
+  return placed;
 }
 
 // ============================================================
-// FALLBACK ALÉATOIRE - Phase 4
+// PHASES 3-4 : REPLIS (en gardant les groupes ensemble)
 // ============================================================
 
 /**
- * Affecte les stages restants aux enseignants avec places disponibles,
- * sans critère géographique (distribution équilibrée).
+ * Affecte les stages encore libres, groupe par groupe, à un enseignant qui
+ * peut prendre TOUT ce qui reste du groupe (le premier selon `rank`).
  */
-function fallbackRandomAssignment(
+function assignRemainingWhole(
+  ctx: SolverContext,
   state: SolverState,
-  stages: StageGeoInfo[],
-  enseignants: EnseignantGeoInfo[],
-  options: StageMatchingOptions
-): { state: SolverState; fallbackRandomCount: number } {
-  let fallbackRandomCount = 0;
+  clusters: StageCluster[],
+  isCandidate: (ens: EnseignantGeoInfo, stage: StageGeoInfo) => boolean,
+  rank: (a: EnseignantGeoInfo, b: EnseignantGeoInfo, stage: StageGeoInfo) => number
+): number {
+  let count = 0;
+  for (const cluster of clusters) {
+    const remaining = cluster.stages.filter(s => !state.affectations.has(s.stageId));
+    if (remaining.length === 0) continue;
 
-  // Stages non affectés (avec ou sans géolocalisation)
-  const unassignedStages = stages.filter(s => !state.affectations.has(s.stageId));
-
-  if (unassignedStages.length === 0) {
-    return { state, fallbackRandomCount: 0 };
+    const whole = ctx.enseignants
+      .filter(e =>
+        loadOf(state, e.enseignantId) + remaining.length <= e.capacityMax &&
+        remaining.every(s => isCandidate(e, s))
+      )
+      .sort((a, b) => rank(a, b, cluster.representative));
+    if (whole.length > 0) {
+      assignStages(state, remaining, whole[0].enseignantId);
+      count += remaining.length;
+    }
   }
+  return count;
+}
 
-  if (options.verbose) {
-    console.log(`[StageSolver] Fallback aléatoire: ${unassignedStages.length} stages restants`);
-  }
-
-  for (const stage of unassignedStages) {
-    // Trouver les enseignants avec places, triés par charge (moins chargés d'abord pour équilibrer)
-    const candidats = enseignants
-      .filter(e => {
-        const currentLoad = state.loads.get(e.enseignantId) || 0;
-        if (currentLoad >= e.capacityMax) return false;
-
-        // Options et exclusions restent des contraintes dures, même en repli
-        return isEligibleForFallback(e, stage);
-      })
-      .map(e => ({
-        enseignant: e,
-        currentLoad: state.loads.get(e.enseignantId) || 0,
-      }))
-      // Prioriser les moins chargés pour équilibrer
-      .sort((a, b) => a.currentLoad - b.currentLoad);
-
-    if (candidats.length > 0) {
-      const best = candidats[0];
-      state.affectations.set(stage.stageId, best.enseignant.enseignantId);
-      state.loads.set(best.enseignant.enseignantId, best.currentLoad + 1);
-      fallbackRandomCount++;
-
-      if (options.verbose) {
-        console.log(`[StageSolver] Fallback aléatoire: ${stage.stageId} -> ${best.enseignant.enseignantId}`);
+/**
+ * Dernier recours pour un groupe que personne ne peut prendre en entier :
+ * stage par stage, en préférant l'enseignant qui a déjà un stage du groupe,
+ * puis celui qui peut en absorber le plus (le moins de morceaux possible).
+ */
+function assignRemainingSplit(
+  ctx: SolverContext,
+  state: SolverState,
+  isCandidate: (ens: EnseignantGeoInfo, stage: StageGeoInfo) => boolean
+): number {
+  let count = 0;
+  for (const cluster of ctx.clusters) {
+    for (const stage of cluster.stages) {
+      if (state.affectations.has(stage.stageId)) continue;
+      const holders = new Set(
+        cluster.stages.map(s => state.affectations.get(s.stageId)).filter((id): id is string => !!id)
+      );
+      const spare = (e: EnseignantGeoInfo) => e.capacityMax - loadOf(state, e.enseignantId);
+      const candidats = ctx.enseignants
+        .filter(e => spare(e) > 0 && isCandidate(e, stage))
+        .sort((a, b) =>
+          Number(holders.has(b.enseignantId)) - Number(holders.has(a.enseignantId)) ||
+          spare(b) - spare(a) ||
+          loadOf(state, a.enseignantId) - loadOf(state, b.enseignantId)
+        );
+      if (candidats.length > 0) {
+        assignStages(state, [stage], candidats[0].enseignantId);
+        count++;
       }
     }
   }
+  return count;
+}
 
-  if (options.verbose) {
-    console.log(`[StageSolver] Fallback aléatoire: ${fallbackRandomCount} affectations`);
+/**
+ * Repli collège : groupes libres confiés EN ENTIER à un enseignant dont le
+ * domicile est dans la même direction depuis le collège (cône), le moindre
+ * détour d'abord. Un groupe qu'aucun enseignant du cône ne peut prendre en
+ * entier passe au repli final, qui tente encore de le garder entier.
+ */
+function fallbackCollegeAssignment(ctx: SolverContext, state: SolverState): number {
+  const college = ctx.opts.collegeGeo;
+  if (!college || ctx.opts.fallbackCollegeActif === false) return 0;
+  const maxAngleDeg = ctx.opts.fallbackAngleMaxDeg ?? 45;
+
+  // Groupes les plus proches du collège d'abord
+  const clusters = ctx.clusters
+    .filter(c => c.representative.geo)
+    .sort((a, b) =>
+      distanceBetween(college, a.representative.geo!) - distanceBetween(college, b.representative.geo!)
+    );
+
+  const count = assignRemainingWhole(
+    ctx, state, clusters,
+    (ens, stage) => {
+      const geo = clusterGeo(ctx, stage);
+      return !!ens.homeGeo && !!geo &&
+        isEligibleForFallback(ens, stage) &&
+        isInDirectionalCone(college, ens.homeGeo, geo, maxAngleDeg);
+    },
+    (a, b, stage) => {
+      const da = estimateDetourKm(college, a.homeGeo!, stage.geo!);
+      const db = estimateDetourKm(college, b.homeGeo!, stage.geo!);
+      if (Math.abs(da - db) > 0.5) return da - db;
+      return (b.capacityMax - loadOf(state, b.enseignantId)) - (a.capacityMax - loadOf(state, a.enseignantId));
+    }
+  );
+
+  if (ctx.opts.verbose) {
+    console.log(`[StageSolver] Fallback collège: ${count} affectations`);
   }
+  return count;
+}
 
-  return { state, fallbackRandomCount };
+/**
+ * Repli final : groupes restants confiés en entier à l'enseignant le moins
+ * chargé qui peut tout prendre ; sinon scindés en un minimum de morceaux.
+ */
+function fallbackRandomAssignment(ctx: SolverContext, state: SolverState): number {
+  const eligible = (ens: EnseignantGeoInfo, stage: StageGeoInfo) => isEligibleForFallback(ens, stage);
+  const count =
+    assignRemainingWhole(
+      ctx, state, ctx.clusters, eligible,
+      (a, b) => loadOf(state, a.enseignantId) - loadOf(state, b.enseignantId)
+    ) + assignRemainingSplit(ctx, state, eligible);
+
+  if (ctx.opts.verbose) {
+    console.log(`[StageSolver] Fallback aléatoire: ${count} affectations`);
+  }
+  return count;
 }
 
 // ============================================================
 // SOLVER PRINCIPAL
 // ============================================================
+
+function round1(n: number): number {
+  return Math.round(n * 10) / 10;
+}
 
 /**
  * Résout l'affectation des stages aux enseignants
@@ -786,179 +1388,184 @@ export function solveStageMatching(
 ): StageMatchingResult {
   const startTime = Date.now();
   const opts: StageMatchingOptions = { ...DEFAULT_STAGE_MATCHING_OPTIONS, ...options };
-  
+
   if (opts.verbose) {
     console.log(`[StageSolver] Démarrage: ${stages.length} stages, ${enseignants.length} enseignants, ${pairs.length} paires`);
   }
-  
-  // Construire la map des paires
-  const pairsMap = buildRoutePairsMap(pairs);
-  
-  // Phase 1: Affectation gloutonne
-  let state = greedyAssignment(stages, enseignants, pairsMap, opts);
-  
+
+  const clusters = buildClusters(stages, opts.clusterDistanceKm ?? 1);
+  const clusterOf = new Map<string, StageCluster>();
+  for (const c of clusters) for (const s of c.stages) clusterOf.set(s.stageId, c);
+
+  const ctx: SolverContext = {
+    opts,
+    enseignants,
+    ensById: new Map(enseignants.map(e => [e.enseignantId, e])),
+    pairsMap: buildRoutePairsMap(pairs),
+    detourCache: new Map(),
+    clusters,
+    clusterOf,
+    targetLoads: computeTargetLoads(enseignants, stages.length, !!opts.equilibrageWeightByHours),
+    avgLoad: enseignants.length > 0 ? stages.length / enseignants.length : 0,
+    minLoads: new Map(),
+    minActive: false,
+  };
+  ctx.minLoads = computeMinLoads(enseignants, ctx.targetLoads, opts.chargeMinRatio ?? 0);
+  const stageById = new Map(stages.map(s => [s.stageId, s]));
+
+  if (opts.verbose && clusters.length < stages.length) {
+    console.log(`[StageSolver] Groupes: ${stages.length} stages → ${clusters.length} lieux (distance < ${opts.clusterDistanceKm ?? 1}km)`);
+  }
+
+  const state = createState(enseignants);
+
+  // Phase 1 : glouton par groupes
+  greedyAssignment(ctx, state, stageById);
   if (opts.verbose) {
     console.log(`[StageSolver] Après glouton: ${state.affectations.size}/${stages.length} affectés`);
   }
-  
-  // Phase 2: Amélioration par recherche locale
+
+  // Phase 2 : stages restés libres (on libère une place si besoin), puis recherche locale
+  placeUnassigned(ctx, state, stageById);
   if (opts.useLocalSearch) {
-    state = localSearch(state, stages, enseignants, pairsMap, opts);
+    localSearch(ctx, state, stageById);
   }
 
-  // Phase 3: Fallback collège - stages dans le cône directionnel collège → domicile enseignant
+  // Phase 2 bis : minimum par enseignant, puis recherche locale qui le respecte
+  ctx.minActive = true;
+  if (enforceMinimumLoads(ctx, state, stageById) > 0 && opts.useLocalSearch) {
+    localSearch(ctx, state, stageById);
+  }
+  placeUnassigned(ctx, state, stageById);
+
+  // Phase 2 ter : regrouper les lieux encore partagés (règle prioritaire)
+  if (consolidatePlaces(ctx, state, stageById) > 0 && opts.useLocalSearch) {
+    localSearch(ctx, state, stageById);
+  }
+
+  // Phase 3 : repli collège (direction du domicile)
   const affectationsAvantFallback = new Set(state.affectations.keys());
-  let fallbackCollegeCount = 0;
-  let fallbackRandomCount = 0;
-
   if (opts.collegeGeo) {
-    const collegeResult = fallbackCollegeAssignment(state, stages, enseignants, opts);
-    state = collegeResult.state;
-    fallbackCollegeCount = collegeResult.fallbackCollegeCount;
-
-    if (opts.verbose && fallbackCollegeCount > 0) {
-      console.log(`[StageSolver] Après fallback collège: ${state.affectations.size}/${stages.length} affectés (+${fallbackCollegeCount})`);
-    }
+    fallbackCollegeAssignment(ctx, state);
   }
-
-  // Tracker les stages après fallback collège (pour distinguer des fallback aléatoires)
   const affectationsApresCollegeFallback = new Set(state.affectations.keys());
 
-  // Phase 4: Fallback aléatoire - stages restants distribués aux enseignants avec places
-  const randomResult = fallbackRandomAssignment(state, stages, enseignants, opts);
-  state = randomResult.state;
-  fallbackRandomCount = randomResult.fallbackRandomCount;
+  // Phase 4 : repli final par équilibrage
+  fallbackRandomAssignment(ctx, state);
 
-  if (opts.verbose && fallbackRandomCount > 0) {
-    console.log(`[StageSolver] Après fallback aléatoire: ${state.affectations.size}/${stages.length} affectés (+${fallbackRandomCount})`);
-  }
-
-  // Construire le résultat
+  // ----- Résultat -----
   const affectations: StageAffectationResult[] = [];
   const nonAffectes: Array<{ stageId: string; eleveId: string; raisons: string[] }> = [];
-  
+
   let dureeTotale = 0;
   let distanceTotale = 0;
-  
+  let detourTotal = 0;
+  let detourCount = 0;
+  let normalCount = 0;
+
   for (const stage of stages) {
     const enseignantId = state.affectations.get(stage.stageId);
 
     if (enseignantId) {
-      const pair = getRoutePair(pairsMap, stage.stageId, enseignantId);
-      const ens = enseignants.find(e => e.enseignantId === enseignantId);
+      const ens = ctx.ensById.get(enseignantId);
+      if (!ens) continue;
+      const pair = pairFor(ctx, stage, enseignantId);
+      const detour = pair ? detourFor(ctx, stage, ens, pair) : undefined;
       const isNormalAffectation = affectationsAvantFallback.has(stage.stageId);
       const isFallbackCollege = !isNormalAffectation && affectationsApresCollegeFallback.has(stage.stageId);
 
-      if (ens) {
-        // Cas normal avec paire existante (proximité domicile)
-        if (pair && isNormalAffectation) {
-          dureeTotale += pair.durationMin;
-          distanceTotale += pair.distanceKm;
-
-          const targetLoads = computeTargetLoads(enseignants, stages.length, !!opts.equilibrageWeightByHours);
-          const ctx = buildScoringCtx(stage, ens, targetLoads, opts);
-
-          affectations.push({
-            stageId: stage.stageId,
-            eleveId: stage.eleveId,
-            enseignantId,
-            distanceKm: pair.distanceKm,
-            durationMin: pair.durationMin,
-            score: computeCandidateScore(
-              pair,
-              state.loads.get(enseignantId) || 0,
-              enseignants.length > 0 ? stages.length / enseignants.length : 0,
-              opts,
-              ctx
-            ),
-            explication: `${ens.prenom} ${ens.nom} - Trajet: ${Math.round(pair.distanceKm)}km, ${Math.round(pair.durationMin)}min`,
-          });
+      if (pair && isNormalAffectation) {
+        normalCount++;
+        dureeTotale += pair.durationMin;
+        distanceTotale += pair.distanceKm;
+        if (detour) {
+          detourTotal += detour.detourMin;
+          detourCount++;
         }
-        // Cas fallback collège (dans le cône directionnel)
-        else if (isFallbackCollege && opts.collegeGeo && stage.geo) {
-          const distanceFromCollege = calculateDistanceKm(
-            opts.collegeGeo.lat, opts.collegeGeo.lon,
-            stage.geo.lat, stage.geo.lon
-          );
 
-          affectations.push({
-            stageId: stage.stageId,
-            eleveId: stage.eleveId,
-            enseignantId,
-            distanceKm: Math.round(distanceFromCollege * 10) / 10,
-            durationMin: 0, // Non pertinent pour fallback
-            score: 80, // Score élevé = moins bon (fallback)
-            explication: `${ens.prenom} ${ens.nom} - 📍 Proche collège (${Math.round(distanceFromCollege)}km)`,
-          });
-        }
-        // Tous les autres cas : repli par équilibrage de charge (dernier recours).
-        // Branche finale volontairement inconditionnelle : un stage affecté doit
-        // toujours figurer dans le résultat, même sans géolocalisation.
-        else {
-          const horsLimite = pair ? exceedsTravelLimits(pair, opts) : false;
-          const detail = !pair
-            ? 'trajet inconnu'
-            : `${Math.round(pair.distanceKm)}km, ${Math.round(pair.durationMin)}min${horsLimite ? ' — hors limite de trajet' : ''}`;
+        const tourneeKm = nearestVisitedKm(state, enseignantId, stage, new Set([stage.stageId]), stageById);
+        const scoring = buildScoringCtx(ctx, stage, ens, detour, tourneeKm);
+        const detourTxt = detour ? ` · détour ${Math.round(detour.detourMin)} min` : '';
 
-          affectations.push({
-            stageId: stage.stageId,
-            eleveId: stage.eleveId,
-            enseignantId,
-            distanceKm: pair ? pair.distanceKm : 0,
-            durationMin: pair ? pair.durationMin : 0,
-            score: 95, // Score élevé = moins bon (dernier recours)
-            explication: `${ens.prenom} ${ens.nom} - 🎲 Affectation équilibrée (${detail})`,
-          });
-        }
+        affectations.push({
+          stageId: stage.stageId,
+          eleveId: stage.eleveId,
+          enseignantId,
+          distanceKm: pair.distanceKm,
+          durationMin: pair.durationMin,
+          detourMin: detour ? round1(detour.detourMin) : undefined,
+          detourKm: detour ? round1(detour.detourKm) : undefined,
+          score: computeCandidateScore(pair, loadOf(state, enseignantId), ctx.avgLoad, opts, scoring),
+          explication: `${ens.prenom} ${ens.nom} - Trajet: ${Math.round(pair.distanceKm)}km, ${Math.round(pair.durationMin)}min${detourTxt}`,
+        });
+      } else if (isFallbackCollege && opts.collegeGeo && clusterGeo(ctx, stage)) {
+        const distanceFromCollege = distanceBetween(opts.collegeGeo, clusterGeo(ctx, stage)!);
+        affectations.push({
+          stageId: stage.stageId,
+          eleveId: stage.eleveId,
+          enseignantId,
+          distanceKm: round1(distanceFromCollege),
+          durationMin: 0, // Non pertinent pour ce repli
+          score: 80,      // Score élevé = moins bon (repli)
+          explication: `${ens.prenom} ${ens.nom} - 📍 Proche collège (${Math.round(distanceFromCollege)}km)`,
+        });
+      } else {
+        // Repli par équilibrage (dernier recours). Branche volontairement
+        // inconditionnelle : un stage affecté figure toujours dans le résultat.
+        const horsLimite = pair ? !isWithinTravelLimits(pair, detour, opts) : false;
+        const detail = !pair
+          ? 'trajet inconnu'
+          : `${Math.round(pair.distanceKm)}km, ${Math.round(pair.durationMin)}min${horsLimite ? ' — hors limite de trajet' : ''}`;
+
+        affectations.push({
+          stageId: stage.stageId,
+          eleveId: stage.eleveId,
+          enseignantId,
+          distanceKm: pair ? pair.distanceKm : 0,
+          durationMin: pair ? pair.durationMin : 0,
+          score: 95,
+          explication: `${ens.prenom} ${ens.nom} - 🎲 Affectation équilibrée (${detail})`,
+        });
       }
     } else {
-      // Déterminer les raisons du non-affectation
       const raisons: string[] = [];
       let hasCandidates = false;
-      
+
       for (const ens of enseignants) {
-        const pair = getRoutePair(pairsMap, stage.stageId, ens.enseignantId);
+        const pair = pairFor(ctx, stage, ens.enseignantId);
         if (!pair) continue;
         hasCandidates = true;
-        
-        const currentLoad = state.loads.get(ens.enseignantId) || 0;
-        const constraints = checkHardConstraints(ens, stage, pair, currentLoad, opts);
-        
-        if (!constraints.valid && constraints.reason) {
-          if (!raisons.includes(constraints.reason)) {
-            raisons.push(constraints.reason);
-          }
+        const detour = detourFor(ctx, stage, ens, pair);
+        const constraints = checkHardConstraints(ens, stage, pair, detour, loadOf(state, ens.enseignantId), opts);
+        if (!constraints.valid && constraints.reason && !raisons.includes(constraints.reason)) {
+          raisons.push(constraints.reason);
         }
       }
-      
-      if (!hasCandidates) {
-        raisons.push('Aucun trajet calculé pour ce stage');
-      }
-      if (raisons.length === 0) {
-        raisons.push('Tous les enseignants ont atteint leur capacité maximale');
-      }
-      
-      nonAffectes.push({
-        stageId: stage.stageId,
-        eleveId: stage.eleveId,
-        raisons,
-      });
+
+      if (!hasCandidates) raisons.push('Aucun trajet calculé pour ce stage');
+      if (raisons.length === 0) raisons.push('Tous les enseignants ont atteint leur capacité maximale');
+
+      nonAffectes.push({ stageId: stage.stageId, eleveId: stage.eleveId, raisons });
     }
   }
-  
-  // Calculer les statistiques
+
+  // Statistiques
   const chargeParEnseignant: Record<string, number> = {};
   for (const [ensId, load] of state.loads) {
     chargeParEnseignant[ensId] = load;
   }
-  
+
   const loads = Array.from(state.loads.values());
   const avgLoad = loads.length > 0 ? loads.reduce((a, b) => a + b, 0) / loads.length : 0;
-  const variance = loads.length > 0 
-    ? loads.reduce((sum, l) => sum + Math.pow(l - avgLoad, 2), 0) / loads.length 
+  const variance = loads.length > 0
+    ? loads.reduce((sum, l) => sum + Math.pow(l - avgLoad, 2), 0) / loads.length
     : 0;
-  const ecartType = Math.sqrt(variance);
-  
+
+  const groupesScindes = clusters.filter(c => {
+    const ids = new Set(c.stages.map(s => state.affectations.get(s.stageId)).filter(Boolean));
+    return ids.size > 1;
+  }).length;
+
   const result: StageMatchingResult = {
     affectations,
     nonAffectes,
@@ -967,22 +1574,66 @@ export function solveStageMatching(
       totalAffectes: affectations.length,
       totalNonAffectes: nonAffectes.length,
       dureeTotaleMin: dureeTotale,
-      dureeMoyenneMin: affectations.length > 0 ? dureeTotale / affectations.length : 0,
+      // Moyennes sur les affectations normales : les replis n'entrent pas dans les totaux
+      dureeMoyenneMin: normalCount > 0 ? dureeTotale / normalCount : 0,
       distanceTotaleKm: distanceTotale,
-      distanceMoyenneKm: affectations.length > 0 ? distanceTotale / affectations.length : 0,
+      distanceMoyenneKm: normalCount > 0 ? distanceTotale / normalCount : 0,
+      detourMoyenMin: detourCount > 0 ? detourTotal / detourCount : undefined,
+      groupesScindes,
       chargeParEnseignant,
-      ecartTypeCharge: ecartType,
+      ecartTypeCharge: Math.sqrt(variance),
     },
     tempsCalculMs: Date.now() - startTime,
   };
-  
+
   if (opts.verbose) {
     console.log(`[StageSolver] Terminé en ${result.tempsCalculMs}ms`);
-    console.log(`[StageSolver] ${affectations.length} affectés, ${nonAffectes.length} non affectés`);
+    console.log(`[StageSolver] ${affectations.length} affectés, ${nonAffectes.length} non affectés, ${groupesScindes} lieu(x) partagé(s)`);
     console.log(`[StageSolver] Durée moyenne: ${Math.round(result.stats.dureeMoyenneMin)}min, Distance moyenne: ${Math.round(result.stats.distanceMoyenneKm)}km`);
   }
-  
+
   return result;
+}
+
+// ============================================================
+// LIEUX PARTAGÉS (affichage du résultat)
+// ============================================================
+
+export interface SharedStagePlace {
+  /** Stages du lieu (à moins de `clusterDistanceKm`, ou même adresse) */
+  stages: StageGeoInfo[];
+  /** Répartition du lieu par enseignant, la plus grosse part d'abord */
+  parEnseignant: Array<{ enseignantId: string; stages: StageGeoInfo[] }>;
+}
+
+/**
+ * Lieux de stage dont les élèves sont suivis par plusieurs enseignants,
+ * selon le même regroupement que l'algorithme (stages à moins de
+ * `clusterDistanceKm`, ou à la même adresse s'ils ne sont pas localisés).
+ * Seuls les stages affectés comptent.
+ */
+export function findSharedStagePlaces(
+  stages: StageGeoInfo[],
+  enseignantParEleve: Map<string, string>,
+  clusterDistanceKm = 1
+): SharedStagePlace[] {
+  const affectes = stages.filter(s => s.eleveId && enseignantParEleve.has(s.eleveId));
+  const places: SharedStagePlace[] = [];
+  for (const cluster of buildClusters(affectes, clusterDistanceKm)) {
+    const parts = new Map<string, StageGeoInfo[]>();
+    for (const s of cluster.stages) {
+      const id = enseignantParEleve.get(s.eleveId)!;
+      parts.set(id, [...(parts.get(id) ?? []), s]);
+    }
+    if (parts.size < 2) continue;
+    places.push({
+      stages: cluster.stages,
+      parEnseignant: [...parts]
+        .map(([enseignantId, list]) => ({ enseignantId, stages: list }))
+        .sort((a, b) => b.stages.length - a.stages.length),
+    });
+  }
+  return places.sort((a, b) => b.parEnseignant.length - a.parEnseignant.length || b.stages.length - a.stages.length);
 }
 
 // ============================================================
@@ -1053,15 +1704,18 @@ export function toEnseignantGeoInfo(ens: {
     homeGeo: ens.lat && ens.lon ? { lat: ens.lat, lon: ens.lon } : undefined,
     homeGeoStatus: toGeoStatus(ens.geoStatus),
     homeGeoErrorMessage: ens.geoErrorMessage,
-    capacityMax: ens.capaciteStage || 10,
+    capacityMax: ens.capaciteStage ?? 10, // 0 = aucun stage (pas « non défini »)
     classesEnCharge: ens.classesEnCharge,
     estProfPrincipal: ens.estProfPrincipal,
     classePP: ens.classePP,
     heures3e: ens.heures3eReelles ?? ens.heuresParNiveau?.['3e'],
-    exclusions: ens.stageExclusions?.map(e => ({
-      type: toExclusionType(e.type),
-      value: e.value,
-      reason: e.reason,
-    })),
+    exclusions: ens.stageExclusions?.flatMap(e => {
+      const type = parseExclusionType(e.type);
+      if (!type) {
+        console.warn(`[StageSolver] Exclusion ignorée, type inconnu « ${e.type} » (${ens.prenom} ${ens.nom})`);
+        return [];
+      }
+      return [{ type, value: e.value, reason: e.reason }];
+    }),
   };
 }

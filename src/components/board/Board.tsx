@@ -38,6 +38,7 @@ import { ContextMenu, type ContextMenuItem } from '../context-menu';
 import { useConfirmReset } from '../../hooks/useConfirm';
 import { EleveInfoModal } from '../modals/EleveInfoModal';
 import { ExportButtons } from '../export';
+import { SharedStagePlacesPanel } from './SharedStagePlacesPanel';
 import { importStageMapDrawer } from '../../lazyModules';
 import { COLLEGE_GEO } from '../../domain/college';
 import { ImportSessionModal } from './ImportSessionModal';
@@ -896,6 +897,15 @@ export const Board: React.FC = () => {
             </ul>
           )}
         </div>
+      )}
+
+      {isStageScenario && (
+        <SharedStagePlacesPanel
+          stages={scenarioStages}
+          affectations={scenarioAffectations}
+          elevesById={elevesById}
+          enseignantsById={enseignantsById}
+        />
       )}
 
       {(isJuryMode || isStageScenario) && activeScenario && (

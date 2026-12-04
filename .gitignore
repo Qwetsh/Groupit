@@ -36,3 +36,6 @@ src/data/local/
 
 # Artefacts de build TypeScript
 *.tsbuildinfo
+
+# Copie locale d'une ancienne version du solveur de stages (banc d'essai)
+src/algorithms/stageSolver.legacy.ts

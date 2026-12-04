@@ -15,7 +15,8 @@ import { useStageStore } from '../../../stores/stageStore';
 import { solveStageMatching, toStageGeoInfo, toEnseignantGeoInfo, type DistributionMode } from '../../../algorithms';
 import { planifierCreneaux } from '../../../algorithms/timeSlots';
 import { runOralDnbSolver, runCustomSolver } from '../../../algorithms/solverRunner';
-import { computeRoutePairs, geocodeAddressWithFallback } from '../../../infrastructure/geo/stageGeoWorkflow';
+import { computeRoutePairs, computeCollegeRoutes, geocodeAddressWithFallback } from '../../../infrastructure/geo/stageGeoWorkflow';
+import { COLLEGE_GEO } from '../../../domain/college';
 import { DistributionModeModal } from '../../modals/DistributionModeModal';
 import '../GuidedMode.css';
 
@@ -272,23 +273,46 @@ export function StepRecap({ onBack }: StepRecapProps) {
           lon: e.lon,
           geoStatus: e.geoStatus,
           geoErrorMessage: e.geoErrorMessage,
-          capaciteStage: e.capaciteStage || scenario.parametres.suiviStage?.capaciteTuteurDefaut || 10,
+          capaciteStage: e.capaciteStage ?? scenario.parametres.suiviStage?.capaciteTuteurDefaut ?? 10,
           classesEnCharge: e.classesEnCharge,
           stageExclusions: e.stageExclusions,
         }));
 
-        // Compute route pairs
-        setProgressMessage('Calcul des itinéraires (préparation)...');
-        setProgressPercent(30);
-        const routeResult = await computeRoutePairs(stageGeoInfos, ensGeoInfos, {
-          maxDistanceKm: scenario.parametres.suiviStage?.distanceMaxKm || 20,
+        // Trajets depuis le collège (pour mesurer le détour de chaque visite)
+        setProgressMessage('Calcul des trajets depuis le collège...');
+        setProgressPercent(25);
+        const collegeRoutes = await computeCollegeRoutes(stageGeoInfos, ensGeoInfos, COLLEGE_GEO, {
           onProgress: (geoState) => {
             if (geoState.total > 0) {
-              setProgressMessage(`Calcul des itinéraires (${geoState.current}/${geoState.total})...`);
-              setProgressPercent(30 + Math.round((geoState.current / geoState.total) * 60));
+              setProgressMessage(`Calcul des trajets depuis le collège (${geoState.current}/${geoState.total})...`);
+              setProgressPercent(25 + Math.round((geoState.current / geoState.total) * 10));
             }
           },
         });
+        for (const s of stageGeoInfos) s.collegeRoute = collegeRoutes.stages.get(s.stageId);
+        for (const e of ensGeoInfos) e.collegeRoute = collegeRoutes.enseignants.get(e.enseignantId);
+
+        // Compute route pairs
+        setProgressMessage('Calcul des itinéraires (préparation)...');
+        setProgressPercent(35);
+        const routeResult = await computeRoutePairs(stageGeoInfos, ensGeoInfos, {
+          maxDistanceKm: scenario.parametres.suiviStage?.distanceMaxKm || 20,
+          collegeGeo: COLLEGE_GEO,
+          onProgress: (geoState) => {
+            if (geoState.total > 0) {
+              setProgressMessage(`Calcul des itinéraires (${geoState.current}/${geoState.total})...`);
+              setProgressPercent(35 + Math.round((geoState.current / geoState.total) * 55));
+            }
+          },
+        });
+
+        const trajetsEstimes = collegeRoutes.estimated + routeResult.errors;
+        if (trajetsEstimes > 0) {
+          setAlertes(prev => [
+            ...prev,
+            `${trajetsEstimes} trajet(s) n'ont pas pu être calculés par la route et ont été estimés à vol d'oiseau : les détours correspondants sont approximatifs.`,
+          ]);
+        }
 
         // === Phase 3: Run the solver ===
         setProgressMessage('Optimisation des affectations...');
@@ -300,6 +324,7 @@ export function StepRecap({ onBack }: StepRecapProps) {
           useLocalSearch: true,
           verbose: true,
           clusterDistanceKm: 1,
+          collegeGeo: COLLEGE_GEO,
         });
 
         // Convert to affectations and save
@@ -312,11 +337,12 @@ export function StepRecap({ onBack }: StepRecapProps) {
             stageId: aff.stageId,
             distanceKm: aff.distanceKm,
             durationMin: aff.durationMin,
+            detourMin: aff.detourMin,
           },
           scoreTotal: aff.score,
           explication: {
             raisonPrincipale: aff.explication,
-            criteresUtilises: ['distance', 'equilibrage'],
+            criteresUtilises: ['detour', 'tournee', 'equilibrage'],
             matiereRespectee: false,
             score: aff.score,
           },

@@ -6,7 +6,7 @@ import * as XLSX from 'xlsx';
 import type { ExportResultData, CsvExportOptions } from './types';
 import type { StageExportResultData, StageCsvExportOptions } from './stageTypes';
 import { DEFAULT_CSV_OPTIONS } from './types';
-import { DEFAULT_STAGE_CSV_OPTIONS } from './stageTypes';
+import { DEFAULT_STAGE_CSV_OPTIONS, formatLieuPartage } from './stageTypes';
 
 // ============================================================
 // TYPES
@@ -281,6 +281,7 @@ function generateStageAffectedData(data: StageExportResultData, options: StageEx
     if (options.includeAdresse) headers.push('Adresse Stage');
     if (options.includeDistance) headers.push('Distance (km)');
     if (options.includeDuration) headers.push('Durée (min)');
+    headers.push('Même lieu, autre enseignant');
 
     rows.push(headers);
   }
@@ -301,6 +302,7 @@ function generateStageAffectedData(data: StageExportResultData, options: StageEx
       if (options.includeAdresse) row.push(eleve.adresseStage || '');
       if (options.includeDistance) row.push(eleve.distanceKm ?? '');
       if (options.includeDuration) row.push(eleve.dureeMin ?? '');
+      row.push(formatLieuPartage(eleve.lieuPartageAvec));
 
       rows.push(row);
     }
@@ -336,6 +338,23 @@ function generateStageUnassignedData(data: StageExportResultData, options: Stage
 }
 
 /**
+ * Feuille des lieux suivis par plusieurs enseignants : une ligne par
+ * enseignant et par lieu
+ */
+function generateStageSharedPlacesData(data: StageExportResultData, options: StageExcelExportOptions): unknown[][] {
+  const rows: unknown[][] = [];
+  if (options.includeHeaders) {
+    rows.push(['Entreprise', 'Adresse', 'Élèves au même lieu', 'Enseignant', 'Élèves suivis']);
+  }
+  for (const lieu of data.lieuxPartages ?? []) {
+    for (const part of lieu.parEnseignant) {
+      rows.push([lieu.entreprise, lieu.adresse, lieu.nbEleves, part.enseignant, part.eleves.join(', ')]);
+    }
+  }
+  return rows;
+}
+
+/**
  * Génère les données pour la feuille des statistiques de stage
  */
 function generateStageStatsData(data: StageExportResultData): unknown[][] {
@@ -348,6 +367,7 @@ function generateStageStatsData(data: StageExportResultData): unknown[][] {
     ['Stages affectés', data.stats.totalAffectes],
     ['Stages non affectés', data.stats.totalNonAffectes],
     ['Taux affectation', `${data.stats.tauxAffectation}%`],
+    ['Lieux suivis par plusieurs enseignants', (data.lieuxPartages ?? []).length],
   ];
 
   // Ajouter les stats optionnelles si disponibles
@@ -388,6 +408,12 @@ export function exportStageExcelResults(
     const unassignedData = generateStageUnassignedData(data, opts);
     const wsUnassigned = createWorksheet(unassignedData, opts);
     XLSX.utils.book_append_sheet(wb, wsUnassigned, 'Non-affectés');
+  }
+
+  // Feuille des lieux suivis par plusieurs enseignants
+  if ((data.lieuxPartages ?? []).length > 0) {
+    const wsShared = createWorksheet(generateStageSharedPlacesData(data, opts), opts);
+    XLSX.utils.book_append_sheet(wb, wsShared, 'Lieux partagés');
   }
 
   // Feuille des statistiques
