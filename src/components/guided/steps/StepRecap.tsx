@@ -15,7 +15,8 @@ import { useStageStore } from '../../../stores/stageStore';
 import { solveStageMatching, toStageGeoInfo, toEnseignantGeoInfo, type DistributionMode } from '../../../algorithms';
 import { planifierCreneaux } from '../../../algorithms/timeSlots';
 import { runOralDnbSolver, runCustomSolver } from '../../../algorithms/solverRunner';
-import { computeRoutePairs, geocodeAddressWithFallback } from '../../../infrastructure/geo/stageGeoWorkflow';
+import { computeRoutePairs, computeCollegeRoutes, geocodeAddressWithFallback } from '../../../infrastructure/geo/stageGeoWorkflow';
+import { COLLEGE_GEO } from '../../../domain/college';
 import { DistributionModeModal } from '../../modals/DistributionModeModal';
 import '../GuidedMode.css';
 
@@ -277,15 +278,30 @@ export function StepRecap({ onBack }: StepRecapProps) {
           stageExclusions: e.stageExclusions,
         }));
 
+        // Trajets depuis le collège (pour mesurer le détour de chaque visite)
+        setProgressMessage('Calcul des trajets depuis le collège...');
+        setProgressPercent(25);
+        const collegeRoutes = await computeCollegeRoutes(stageGeoInfos, ensGeoInfos, COLLEGE_GEO, {
+          onProgress: (geoState) => {
+            if (geoState.total > 0) {
+              setProgressMessage(`Calcul des trajets depuis le collège (${geoState.current}/${geoState.total})...`);
+              setProgressPercent(25 + Math.round((geoState.current / geoState.total) * 10));
+            }
+          },
+        });
+        for (const s of stageGeoInfos) s.collegeRoute = collegeRoutes.stages.get(s.stageId);
+        for (const e of ensGeoInfos) e.collegeRoute = collegeRoutes.enseignants.get(e.enseignantId);
+
         // Compute route pairs
         setProgressMessage('Calcul des itinéraires (préparation)...');
-        setProgressPercent(30);
+        setProgressPercent(35);
         const routeResult = await computeRoutePairs(stageGeoInfos, ensGeoInfos, {
           maxDistanceKm: scenario.parametres.suiviStage?.distanceMaxKm || 20,
+          collegeGeo: COLLEGE_GEO,
           onProgress: (geoState) => {
             if (geoState.total > 0) {
               setProgressMessage(`Calcul des itinéraires (${geoState.current}/${geoState.total})...`);
-              setProgressPercent(30 + Math.round((geoState.current / geoState.total) * 60));
+              setProgressPercent(35 + Math.round((geoState.current / geoState.total) * 55));
             }
           },
         });
@@ -300,6 +316,7 @@ export function StepRecap({ onBack }: StepRecapProps) {
           useLocalSearch: true,
           verbose: true,
           clusterDistanceKm: 1,
+          collegeGeo: COLLEGE_GEO,
         });
 
         // Convert to affectations and save
@@ -312,11 +329,12 @@ export function StepRecap({ onBack }: StepRecapProps) {
             stageId: aff.stageId,
             distanceKm: aff.distanceKm,
             durationMin: aff.durationMin,
+            detourMin: aff.detourMin,
           },
           scoreTotal: aff.score,
           explication: {
             raisonPrincipale: aff.explication,
-            criteresUtilises: ['distance', 'equilibrage'],
+            criteresUtilises: ['detour', 'tournee', 'equilibrage'],
             matiereRespectee: false,
             score: aff.score,
           },

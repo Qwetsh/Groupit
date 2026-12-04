@@ -8,6 +8,7 @@ import type {
   StageGeoInfo, 
   EnseignantGeoInfo,
   TeacherStagePair,
+  RouteMetricsLite,
   GeoStatus,
   GeoPrecision,
   GeoStatusExtended,
@@ -17,7 +18,7 @@ import {
   getRouteCache,
   upsertRouteCache,
 } from './cacheRepo';
-import { getNearestPoints, haversineDistance } from './hash';
+import { haversineDistance, estimateDetourKm, estimateRoute } from './hash';
 import { geocodeWithFallback, toGeoStatus } from './geocodeFallback';
 
 // ============================================================
@@ -105,8 +106,39 @@ export async function getRouteMetrics(
 }
 
 /**
+ * Choisit, pour un stage, les enseignants dont on calculera le trajet.
+ *
+ * - Sans collège : les N plus proches du stage, dans la limite `maxDistanceKm`.
+ * - Avec collège : les N pour qui le stage fait le moins de détour sur le
+ *   trajet collège → domicile. Un enseignant qui habite loin reste candidat
+ *   si le stage est sur sa route (détour estimé ≤ `maxDetourKm`).
+ */
+export function selectCandidateTeachers(
+  stageGeo: GeoPoint,
+  enseignants: EnseignantGeoInfo[],
+  options: { maxCandidats: number; maxDistanceKm: number; collegeGeo?: GeoPoint; maxDetourKm?: number }
+): EnseignantGeoInfo[] {
+  const { maxCandidats, maxDistanceKm, collegeGeo, maxDetourKm = 8 } = options;
+  const scored = enseignants
+    .filter(e => e.homeGeo)
+    .map(e => {
+      const home = e.homeGeo!;
+      const distance = haversineDistance(stageGeo.lat, stageGeo.lon, home.lat, home.lon);
+      const detour = collegeGeo ? estimateDetourKm(collegeGeo, home, stageGeo) : undefined;
+      return { e, distance, detour };
+    })
+    .filter(c => c.distance <= maxDistanceKm || (c.detour !== undefined && c.detour <= maxDetourKm));
+
+  scored.sort((a, b) =>
+    collegeGeo ? (a.detour! - b.detour!) || (a.distance - b.distance) : a.distance - b.distance
+  );
+  return scored.slice(0, maxCandidats).map(c => c.e);
+}
+
+/**
  * Calcule les trajets pour toutes les paires enseignant-stage nécessaires
- * Optimisation: limite aux N enseignants les plus proches de chaque stage
+ * Optimisation: limite aux N enseignants candidats de chaque stage
+ * (voir selectCandidateTeachers)
  */
 export async function computeRoutePairs(
   stages: StageGeoInfo[],
@@ -114,6 +146,10 @@ export async function computeRoutePairs(
   options?: {
     maxCandidatsParStage?: number;
     maxDistanceKm?: number;
+    /** Position du collège : les candidats sont choisis selon le détour */
+    collegeGeo?: GeoPoint;
+    /** Détour max (km à vol d'oiseau) pour rester candidat au-delà de maxDistanceKm */
+    maxDetourKm?: number;
     onProgress?: (state: GeoProgressState) => void;
     abortSignal?: AbortSignal;
     delayMs?: number;
@@ -136,21 +172,14 @@ export async function computeRoutePairs(
   }> = [];
   
   for (const stage of validStages) {
-    // Trouver les N enseignants les plus proches (distance à vol d'oiseau)
-    const enseignantsWithGeo = validEnseignants.map(e => ({
-      ...e,
-      lat: e.homeGeo!.lat,
-      lon: e.homeGeo!.lon,
-    }));
-    
-    const nearest = getNearestPoints(
-      stage.geo!.lat,
-      stage.geo!.lon,
-      enseignantsWithGeo,
-      maxCandidats
-    ).filter(e => haversineDistance(stage.geo!.lat, stage.geo!.lon, e.lat, e.lon) <= maxDistanceKm);
-    
-    for (const ens of nearest) {
+    const candidats = selectCandidateTeachers(stage.geo!, validEnseignants, {
+      maxCandidats,
+      maxDistanceKm,
+      collegeGeo: options?.collegeGeo,
+      maxDetourKm: options?.maxDetourKm,
+    });
+
+    for (const ens of candidats) {
       pairsToCompute.push({
         stageId: stage.stageId,
         enseignantId: ens.enseignantId,
@@ -252,6 +281,76 @@ export async function computeRoutePairs(
   state.completedAt = new Date();
   options?.onProgress?.(state);
   
+  return result;
+}
+
+// ============================================================
+// TRAJETS DEPUIS LE COLLÈGE (calcul du détour)
+// ============================================================
+
+export interface CollegeRoutesResult {
+  /** stageId → trajet collège → stage */
+  stages: Map<string, RouteMetricsLite>;
+  /** enseignantId → trajet collège → domicile */
+  enseignants: Map<string, RouteMetricsLite>;
+  /** Trajets estimés faute d'itinéraire calculé */
+  estimated: number;
+}
+
+/**
+ * Calcule les trajets collège → stage et collège → domicile, nécessaires au
+ * calcul du détour. Un trajet qui échoue est estimé à vol d'oiseau.
+ */
+export async function computeCollegeRoutes(
+  stages: StageGeoInfo[],
+  enseignants: EnseignantGeoInfo[],
+  collegeGeo: GeoPoint,
+  options?: {
+    onProgress?: (state: GeoProgressState) => void;
+    abortSignal?: AbortSignal;
+  }
+): Promise<CollegeRoutesResult> {
+  const targets: Array<{ kind: 'stage' | 'ens'; id: string; to: GeoPoint }> = [
+    ...stages
+      .filter(s => s.geo && (s.geoStatus === 'ok' || s.geoStatus === 'manual'))
+      .map(s => ({ kind: 'stage' as const, id: s.stageId, to: s.geo! })),
+    ...enseignants
+      .filter(e => e.homeGeo && (e.homeGeoStatus === 'ok' || e.homeGeoStatus === 'manual'))
+      .map(e => ({ kind: 'ens' as const, id: e.enseignantId, to: e.homeGeo! })),
+  ];
+
+  const result: CollegeRoutesResult = { stages: new Map(), enseignants: new Map(), estimated: 0 };
+  const state: GeoProgressState = {
+    phase: 'routing',
+    current: 0,
+    total: targets.length,
+    errors: [],
+    startedAt: new Date(),
+  };
+  options?.onProgress?.(state);
+
+  const concurrency = 5;
+  for (let i = 0; i < targets.length; i += concurrency) {
+    if (options?.abortSignal?.aborted) break;
+    const batch = targets.slice(i, i + concurrency);
+    const metrics = await Promise.all(batch.map(t => getRouteMetrics(collegeGeo, t.to).catch(() => null)));
+
+    batch.forEach((t, k) => {
+      let m = metrics[k];
+      if (!m) {
+        m = estimateRoute(collegeGeo, t.to);
+        result.estimated++;
+      }
+      (t.kind === 'stage' ? result.stages : result.enseignants).set(t.id, m);
+    });
+
+    state.current = Math.min(i + concurrency, targets.length);
+    options?.onProgress?.(state);
+  }
+
+  state.phase = 'done';
+  state.completedAt = new Date();
+  options?.onProgress?.(state);
   return result;
 }
 

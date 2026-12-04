@@ -145,3 +145,41 @@ export function getNearestPoints<T extends { lat: number; lon: number }>(
 ): T[] {
   return sortByDistance(refLat, refLon, points).slice(0, n);
 }
+
+// ============================================================
+// DÉTOUR ET ESTIMATION DE TRAJET
+// ============================================================
+
+/** Rapport moyen entre distance routière et distance à vol d'oiseau */
+export const ROAD_FACTOR = 1.3;
+/** Vitesse moyenne utilisée pour estimer une durée sans calcul d'itinéraire */
+export const AVERAGE_SPEED_KMH = 50;
+
+/**
+ * Estime un trajet routier à partir de la distance à vol d'oiseau.
+ * Sert quand l'itinéraire réel n'a pas pu être calculé.
+ */
+export function estimateRoute(
+  from: { lat: number; lon: number },
+  to: { lat: number; lon: number }
+): { distanceKm: number; durationMin: number } {
+  const distanceKm = haversineDistance(from.lat, from.lon, to.lat, to.lon) * ROAD_FACTOR;
+  return { distanceKm, durationMin: (distanceKm / AVERAGE_SPEED_KMH) * 60 };
+}
+
+/**
+ * Détour géométrique (km, à vol d'oiseau) pour passer par `stop` sur le trajet
+ * `origin` → `destination` : d(origin, stop) + d(stop, destination) − d(origin, destination).
+ * Vaut 0 quand le point est exactement sur la ligne droite entre les deux.
+ */
+export function estimateDetourKm(
+  origin: { lat: number; lon: number },
+  destination: { lat: number; lon: number },
+  stop: { lat: number; lon: number }
+): number {
+  const viaStop =
+    haversineDistance(origin.lat, origin.lon, stop.lat, stop.lon) +
+    haversineDistance(stop.lat, stop.lon, destination.lat, destination.lon);
+  const direct = haversineDistance(origin.lat, origin.lon, destination.lat, destination.lon);
+  return Math.max(0, viaStop - direct);
+}

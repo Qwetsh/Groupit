@@ -1021,7 +1021,7 @@ export function StepConfiguration({ onNext, onBack, lanceLeCalcul = false }: Ste
               <div className="form-row-3col">
                 <div className="form-group">
                   <label>Distance max (km)</label>
-                  <p className="form-hint">Trajet domicile-stage max.</p>
+                  <p className="form-hint">Trajet domicile-stage max, sauf stage sur la route du collège.</p>
                   <div className="number-input-group">
                     <button className="number-btn" onClick={() => setDistanceMaxKm(Math.max(5, distanceMaxKm - 5))}>-</button>
                     <input
@@ -1038,7 +1038,7 @@ export function StepConfiguration({ onNext, onBack, lanceLeCalcul = false }: Ste
 
                 <div className="form-group">
                   <label>Durée max (min)</label>
-                  <p className="form-hint">Trajet domicile-stage max.</p>
+                  <p className="form-hint">Trajet domicile-stage max, sauf stage sur la route du collège.</p>
                   <div className="number-input-group">
                     <button className="number-btn" onClick={() => setDureeMaxMin(Math.max(10, dureeMaxMin - 5))}>-</button>
                     <input

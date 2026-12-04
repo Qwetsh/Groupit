@@ -14,6 +14,10 @@ export {
   haversineDistance,
   sortByDistance,
   getNearestPoints,
+  estimateRoute,
+  estimateDetourKm,
+  ROAD_FACTOR,
+  AVERAGE_SPEED_KMH,
 } from './hash';
 
 // Geocode providers
@@ -53,9 +57,12 @@ export {
   geocodeAddressWithFallback,
   getRouteMetrics,
   computeRoutePairs,
+  computeCollegeRoutes,
+  selectCandidateTeachers,
   buildRoutePairsMap,
   getRoutePair,
   type RouteBatchResult,
+  type CollegeRoutesResult,
 } from './stageGeoWorkflow';
 
 // Geocode with fallback (version unifiée)

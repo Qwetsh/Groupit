@@ -153,6 +153,16 @@ export interface StageGeoInfo {
   tuteur?: string;
   dateDebut?: string;
   dateFin?: string;
+  /** Trajet routier collège → stage (sert au calcul du détour). Estimé s'il manque. */
+  collegeRoute?: RouteMetricsLite;
+}
+
+/**
+ * Distance et durée d'un trajet routier (forme minimale)
+ */
+export interface RouteMetricsLite {
+  distanceKm: number;
+  durationMin: number;
 }
 
 /**
@@ -173,6 +183,8 @@ export interface EnseignantGeoInfo {
   classePP?: string;              // Classe dont il est PP
   heures3e?: number;              // Heures avec les 3èmes (pour équilibrage pondéré)
   exclusions?: StageExclusion[];
+  /** Trajet routier collège → domicile (sert au calcul du détour). Estimé s'il manque. */
+  collegeRoute?: RouteMetricsLite;
 }
 
 /**
@@ -217,6 +229,10 @@ export interface StageAffectationResult {
   enseignantId: string;
   distanceKm: number;
   durationMin: number;
+  /** Détour (min) par rapport au trajet direct collège → domicile, si le collège est connu */
+  detourMin?: number;
+  /** Détour (km) par rapport au trajet direct collège → domicile, si le collège est connu */
+  detourKm?: number;
   score: number;
   explication: string;
 }
@@ -232,6 +248,10 @@ export interface StageAffectationStats {
   dureeMoyenneMin: number;
   distanceTotaleKm: number;
   distanceMoyenneKm: number;
+  /** Détour moyen (min) des affectations normales, si le collège est connu */
+  detourMoyenMin?: number;
+  /** Nombre de lieux (groupes de stages proches) partagés entre plusieurs enseignants */
+  groupesScindes?: number;
   chargeParEnseignant: Record<string, number>;
   ecartTypeCharge: number;
 }
@@ -260,16 +280,30 @@ export interface StageMatchingOptions {
   poidsEquilibrage: number;       // Poids de l'équilibrage de charge
   poidsElevesEnCours?: number;    // Poids du critère "élèves en cours"
   poidsProfPrincipal?: number;    // Poids du critère "professeur principal"
+  poidsTournee?: number;          // Poids du critère "tournée" (stages voisins chez le même enseignant)
 
   // Contraintes
-  dureeMaxMin?: number;           // Durée max acceptée (minutes)
-  distanceMaxKm?: number;         // Distance max acceptée (km)
+  dureeMaxMin?: number;           // Durée max domicile → stage (minutes)
+  distanceMaxKm?: number;         // Distance max domicile → stage (km)
+  /**
+   * Détour max (minutes) sur le trajet collège → domicile. Un stage dont le détour
+   * reste sous ce seuil est accepté même s'il dépasse les limites domicile → stage :
+   * il est « sur la route ». Ne s'applique que si collegeGeo est fourni.
+   */
+  detourMaxMin?: number;
 
   // Clustering
   clusterDistanceKm?: number;     // Distance max pour regrouper les stages (défaut: 1km)
+  tourneeDistanceKm?: number;     // Rayon dans lequel deux stages forment une tournée (défaut: 3km)
 
   // Équilibrage pondéré par heures
   equilibrageWeightByHours?: boolean; // Pondérer l'équilibrage par les heures 3e
+  /**
+   * Minimum de stages par enseignant, en part de sa charge cible (0,5 = la
+   * moitié, arrondie à l'inférieur). 0 désactive. Sans ce minimum, le critère
+   * du détour laisse sans stage ceux qui habitent près du collège.
+   */
+  chargeMinRatio?: number;
 
   // Optimisation
   maxCandidatsParStage?: number;  // Limiter les candidats par stage (perf)
@@ -277,7 +311,7 @@ export interface StageMatchingOptions {
   maxIterations?: number;         // Itérations max pour local search
   localSearchTimeoutMs?: number;  // Timeout pour éviter freeze UI
 
-  // Fallback pour enseignants éloignés des stages
+  // Collège : référence du détour (score principal) et du repli directionnel
   collegeGeo?: GeoPoint;          // Position du collège
   fallbackCollegeActif?: boolean; // Activer le fallback collège (défaut: true si collegeGeo fourni)
   fallbackAngleMaxDeg?: number;   // Demi-angle du cône directionnel (défaut: 45° = cône de 90°)
@@ -291,10 +325,14 @@ export const DEFAULT_STAGE_MATCHING_OPTIONS: StageMatchingOptions = {
   poidsEquilibrage: 20,
   poidsElevesEnCours: 0,          // Désactivé par défaut
   poidsProfPrincipal: 0,          // Désactivé par défaut
+  poidsTournee: 20,
   dureeMaxMin: 60,
   distanceMaxKm: 50,
+  detourMaxMin: 10,
   clusterDistanceKm: 1,           // Regrouper les stages à moins de 1km
+  tourneeDistanceKm: 3,
   equilibrageWeightByHours: false, // Équilibrage simple par défaut
+  chargeMinRatio: 0.5,
   maxCandidatsParStage: 10,
   useLocalSearch: true,
   maxIterations: 50,
