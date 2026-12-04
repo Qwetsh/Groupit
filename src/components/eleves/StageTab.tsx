@@ -21,6 +21,8 @@ import {
 } from '../../services/stageImportService';
 import { overrideKey } from '../../services/stageSheetReader';
 import { StageImportLayoutPanel } from '../import/StageImportLayoutPanel';
+import { UnmatchedStudentsPanel } from '../import/UnmatchedStudentsPanel';
+import { useNewStudentsFromImport } from '../import/useNewStudentsFromImport';
 import { geocodeAddressWithFallback } from '../../infrastructure/geo/stageGeoWorkflow';
 import {
   Search,
@@ -68,6 +70,7 @@ interface ImportModalProps {
 
 function StageImportModal({ onClose, onImportComplete }: ImportModalProps) {
   const eleves = useEleveStore(state => state.eleves);
+  const addEleves = useEleveStore(state => state.addEleves);
   const bulkUpsertStagesForEleves = useStageStore(state => state.bulkUpsertStagesForEleves);
   const updateStage = useStageStore(state => state.updateStage);
   const loadGlobalStages = useStageStore(state => state.loadGlobalStages);
@@ -160,6 +163,14 @@ function StageImportModal({ onClose, onImportComplete }: ImportModalProps) {
     setStep('preview');
   };
 
+  // Élèves non trouvés à ajouter comme nouveaux élèves (créés à l'import)
+  const newStudents = useNewStudentsFromImport(result?.unmatched);
+  const [createdCount, setCreatedCount] = useState(0);
+  const knownClasses = useMemo(
+    () => Array.from(new Set(eleves.map(e => e.classe).filter(Boolean))).sort((a, b) => a.localeCompare(b, 'fr')),
+    [eleves]
+  );
+
   // Get all matches (original + resolved ambiguous)
   const allMatched = useMemo(() => {
     if (!result) return [];
@@ -167,11 +178,13 @@ function StageImportModal({ onClose, onImportComplete }: ImportModalProps) {
   }, [result, resolvedMatches]);
 
   const handleConfirmImport = async () => {
-    if (allMatched.length === 0) return;
+    if (allMatched.length === 0 && newStudents.readyCount === 0) return;
 
     setImporting(true);
     try {
-      const stageData = convertMatchedRowsToStageData(allMatched);
+      const createdRows = await newStudents.createSelected(addEleves);
+      setCreatedCount(createdRows.length);
+      const stageData = convertMatchedRowsToStageData([...allMatched, ...createdRows]);
       const importResult = await bulkUpsertStagesForEleves(stageData);
 
       // Lancer le géocodage automatique des stages importés
@@ -465,27 +478,7 @@ function StageImportModal({ onClose, onImportComplete }: ImportModalProps) {
                 </div>
               )}
 
-              {result.unmatched.length > 0 && (
-                <div className="preview-section errors">
-                  <h4>Élèves non trouvés ({result.unmatched.length})</h4>
-                  <ul className="error-list">
-                    {result.unmatched.slice(0, 5).map((row, i) => (
-                      <li key={i}>
-                        <span className="name">{row.prenom} {row.nom}</span>
-                        <span className="reason">{row.reason}</span>
-                        {row.suggestions && row.suggestions.length > 0 && (
-                          <span className="suggestions">
-                            Suggestions: {row.suggestions.join(', ')}
-                          </span>
-                        )}
-                      </li>
-                    ))}
-                    {result.unmatched.length > 5 && (
-                      <li className="more">... et {result.unmatched.length - 5} autres</li>
-                    )}
-                  </ul>
-                </div>
-              )}
+              <UnmatchedStudentsPanel state={newStudents} classes={knownClasses} busy={importing} />
             </div>
           )}
 
@@ -585,6 +578,11 @@ function StageImportModal({ onClose, onImportComplete }: ImportModalProps) {
               <CheckCircle size={64} className="success-icon" />
               <h3>Import et géocodage terminés !</h3>
               <p>Les stages ont été mis à jour avec succès.</p>
+              {createdCount > 0 && (
+                <p>
+                  {createdCount === 1 ? '1 nouvel élève a été ajouté' : `${createdCount} nouveaux élèves ont été ajoutés`} à votre liste.
+                </p>
+              )}
             </div>
           )}
         </div>
@@ -603,9 +601,11 @@ function StageImportModal({ onClose, onImportComplete }: ImportModalProps) {
               <button
                 className="btn-primary"
                 onClick={handleConfirmImport}
-                disabled={importing || allMatched.length === 0}
+                disabled={importing || allMatched.length + newStudents.readyCount === 0}
               >
-                {importing ? 'Import en cours...' : `Importer et géocoder ${allMatched.length} stage(s)`}
+                {importing
+                  ? 'Import en cours...'
+                  : `Importer et géocoder ${allMatched.length + newStudents.readyCount} stage(s)${newStudents.readyCount > 0 ? ` dont ${newStudents.readyCount} nouvel(s) élève(s)` : ''}`}
               </button>
             </>
           )}

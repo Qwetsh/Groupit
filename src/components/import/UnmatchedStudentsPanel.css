@@ -1,0 +1,160 @@
+/* Élèves non trouvés à l'import des stages : création de nouveaux élèves. */
+
+.unmatched-panel {
+  margin-bottom: 16px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-alt);
+  color: var(--text);
+  font-size: 0.85rem;
+}
+
+.unmatched-panel-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.unmatched-panel-header h4 {
+  margin: 0;
+  font-size: 0.9rem;
+}
+
+.unmatched-panel-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.unmatched-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border: 1px solid var(--border-strong, var(--border));
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+
+.unmatched-btn.primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--text-on-accent, #fff);
+}
+
+.unmatched-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.unmatched-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.unmatched-hint {
+  margin: 0 0 10px;
+  color: var(--text-muted);
+}
+
+.unmatched-rows {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+.unmatched-rows li {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 4px 12px;
+  align-items: center;
+  padding: 8px 10px;
+  margin-bottom: 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+}
+
+.unmatched-rows li.is-selected {
+  border-color: var(--accent);
+}
+
+.unmatched-check {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  font-size: 0.72rem;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.unmatched-check input {
+  width: 16px;
+  height: 16px;
+  cursor: pointer;
+}
+
+.unmatched-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1.2fr) minmax(70px, 0.6fr);
+  gap: 8px;
+}
+
+.unmatched-field {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.unmatched-field label {
+  font-size: 0.72rem;
+  color: var(--text-muted);
+}
+
+.unmatched-field input {
+  width: 100%;
+  min-width: 0;
+  padding: 4px 6px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+}
+
+.unmatched-field input[aria-invalid='true'] {
+  border-color: var(--danger);
+}
+
+.unmatched-info {
+  grid-column: 2;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+
+.unmatched-suggest {
+  color: var(--warning-text);
+}
+
+.unmatched-problem {
+  color: var(--danger-text, var(--danger));
+}
+
+.unmatched-summary {
+  margin: 8px 0 0;
+  font-weight: 600;
+}
