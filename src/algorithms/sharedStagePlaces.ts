@@ -2,9 +2,9 @@
 // LIEUX DE STAGE PARTAGÉS - à partir des affectations enregistrées
 // ============================================================
 //
-// Même règle que l'algorithme d'affectation : stages à moins de 1 km, ou à
-// la même adresse s'ils ne sont pas localisés. Utilisé par le tableau des
-// résultats et par les exports, pour qu'ils listent les mêmes lieux.
+// Un lieu = une même entreprise ou une même adresse (pas seulement des stages
+// proches : des magasins voisins sont des lieux différents). Utilisé par le
+// tableau des résultats et par les exports, pour qu'ils listent les mêmes lieux.
 
 import type { Stage } from '../domain/models';
 import { findSharedStagePlaces, toStageGeoInfo, type SharedStagePlace } from './stageSolver';
