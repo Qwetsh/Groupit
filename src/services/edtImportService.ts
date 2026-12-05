@@ -18,6 +18,7 @@ import { isDemiJourneeId, type DemiJourneeId } from '../domain/demiJournees';
 interface ReleveCours {
   jour?: string;
   debut?: string;
+  fin?: string;
   classes?: string[] | string;
   nature?: string;
 }
@@ -30,6 +31,7 @@ interface ReleveProf {
 
 interface Releve {
   releve_le?: string;
+  semaines?: { A?: { du?: string } };
   professeurs?: ReleveProf[];
 }
 
@@ -119,7 +121,41 @@ function coursHabituel(c: ReleveCours): boolean {
   return c.nature !== 'exceptionnel';
 }
 
-function edtDuProf(prof: ReleveProf, releveLe?: string): { edt: EnseignantEdt; vide: boolean } {
+function minutesDe(heure: string | undefined): number | null {
+  const m = /^(\d{1,2})[:h](\d{2})/.exec((heure ?? '').trim());
+  return m ? Number(m[1]) * 60 + Number(m[2]) : null;
+}
+
+/**
+ * Heures de cours avec des 3e sur une semaine : cours de l'emploi du temps
+ * normal (« habituel », même annulé cette semaine-là), créneaux superposés
+ * comptés une seule fois.
+ */
+export function heures3eDeLaSemaine(cours: ReleveCours[] | undefined): number {
+  const parJour = new Map<string, Array<[number, number]>>();
+  for (const c of cours ?? []) {
+    if (c.nature !== undefined && c.nature !== 'habituel') continue;
+    const avec3e = ([] as string[]).concat(c.classes ?? []).some(raw => analyserClasse(String(raw)).niveau === '3e');
+    const debut = minutesDe(c.debut);
+    const fin = minutesDe(c.fin);
+    if (!avec3e || !c.jour || debut === null || fin === null || fin <= debut) continue;
+    const jour = normalize(c.jour);
+    parJour.set(jour, [...(parJour.get(jour) ?? []), [debut, fin]]);
+  }
+  let minutes = 0;
+  for (const creneaux of parJour.values()) {
+    creneaux.sort((a, b) => a[0] - b[0]);
+    let [debut, fin] = creneaux[0];
+    for (const [d, f] of creneaux.slice(1)) {
+      if (d <= fin) fin = Math.max(fin, f);
+      else { minutes += fin - debut; [debut, fin] = [d, f]; }
+    }
+    minutes += fin - debut;
+  }
+  return Math.round((minutes / 60) * 10) / 10;
+}
+
+function edtDuProf(prof: ReleveProf, releveLe?: string, semaineADu?: string): { edt: EnseignantEdt; vide: boolean } {
   const semaines = { A: new Set<string>(), B: new Set<string>() };
   const niveaux = new Set<EnseignantEdt['niveaux'][number]>();
   const classes = new Set<string>();
@@ -145,6 +181,8 @@ function edtDuProf(prof: ReleveProf, releveLe?: string): { edt: EnseignantEdt; v
       niveaux: [...niveaux].sort(ordre) as EnseignantEdt['niveaux'],
       classes: [...classes].sort(ordre),
       releveLe,
+      heures3e: { A: heures3eDeLaSemaine(prof.semaine_A), B: heures3eDeLaSemaine(prof.semaine_B) },
+      ...(semaineADu ? { semaineADu } : {}),
     },
     vide: total === 0,
   };
@@ -165,7 +203,8 @@ export function lireReleve(texte: string): { releveLe?: string; profs: EdtProf[]
     .filter(p => p && typeof p.nom === 'string' && p.nom.trim())
     .map(p => {
       const { nom, initiale } = parseReleveName(p.nom!);
-      const { edt, vide } = edtDuProf(p, data.releve_le);
+      const semaineADu = /^\d{4}-\d{2}-\d{2}$/.test(data.semaines?.A?.du ?? '') ? data.semaines!.A!.du : undefined;
+      const { edt, vide } = edtDuProf(p, data.releve_le, semaineADu);
       return { nomReleve: p.nom!.trim(), nom, initiale, edt, vide };
     });
   return { releveLe: data.releve_le, profs };

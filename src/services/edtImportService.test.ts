@@ -8,6 +8,7 @@ import {
   lireReleve,
   rapprocherEnseignants,
   changementsPourEnseignant,
+  heures3eDeLaSemaine,
 } from './edtImportService';
 
 function prof(id: string, nom: string, prenom: string, classesEnCharge: string[] = []): Enseignant {
@@ -64,6 +65,7 @@ describe('lecture du relevé', () => {
       niveaux: ['3e', '4e', '5e'],
       classes: ['3D', '4C', '5A'],
       releveLe: '2026-11-20',
+      heures3e: { A: 0, B: 0 }, // pas d'heure de fin dans ce relevé
     });
     expect(profs[1].vide).toBe(true);
   });
@@ -100,5 +102,34 @@ describe('rapprochement avec les enseignants', () => {
     const changes = changementsPourEnseignant(ENSEIGNANTS[0], profs[0], true);
     expect(changes.classesEnCharge).toEqual(['4C', '3B', '3D', '5A']);
     expect(changementsPourEnseignant(ENSEIGNANTS[0], profs[0], false).classesEnCharge).toBeUndefined();
+  });
+});
+
+describe('heures de 3e libérées', () => {
+  it("compte les cours habituels avec des 3e, classes ou groupes, une seule fois par créneau", () => {
+    const h = heures3eDeLaSemaine([
+      { jour: 'lundi', debut: '08:15', fin: '09:15', classes: ['3A'], nature: 'habituel' },
+      // même créneau superposé (changement de salle + cours annulé) : compté une fois
+      { jour: 'lundi', debut: '08:15', fin: '09:15', classes: ['3A'], nature: 'habituel' },
+      { jour: 'lundi', debut: '10:15', fin: '12:10', classes: ['[3°CP2]'], nature: 'habituel' },
+      { jour: 'mardi', debut: '08:15', fin: '09:15', classes: ['4B'], nature: 'habituel' },
+      { jour: 'mardi', debut: '09:15', fin: '10:15', classes: ['3C'], nature: 'exceptionnel' },
+      { jour: 'mardi', debut: '10:15', fin: '11:15', classes: ['3C'], nature: 'incertain' },
+    ]);
+    expect(h).toBeCloseTo(1 + 115 / 60, 1);
+  });
+
+  it("garde les heures de chaque semaine et le lundi de la semaine A", () => {
+    const { profs } = lireReleve(JSON.stringify({
+      releve_le: '2026-11-28',
+      semaines: { A: { du: '2026-11-23' }, B: { du: '2026-11-30' } },
+      professeurs: [{
+        nom: 'M. BLEU T.',
+        semaine_A: [{ jour: 'lundi', debut: '08:15', fin: '10:15', classes: ['3B'], nature: 'habituel' }],
+        semaine_B: [{ jour: 'jeudi', debut: '13:40', fin: '14:40', classes: ['3B'], nature: 'habituel' }],
+      }],
+    }));
+    expect(profs[0].edt.heures3e).toEqual({ A: 2, B: 1 });
+    expect(profs[0].edt.semaineADu).toBe('2026-11-23');
   });
 });

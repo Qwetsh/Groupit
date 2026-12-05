@@ -17,6 +17,7 @@ import { planifierCreneaux } from '../../../algorithms/timeSlots';
 import { runOralDnbSolver, runCustomSolver } from '../../../algorithms/solverRunner';
 import { computeRoutePairs, computeCollegeRoutes, geocodeAddressWithFallback } from '../../../infrastructure/geo/stageGeoWorkflow';
 import { COLLEGE_GEO } from '../../../domain/college';
+import { capacitesSelonHeures, heuresLibereesSemaineStage } from '../../../domain/heuresLiberees';
 import { DistributionModeModal } from '../../modals/DistributionModeModal';
 import '../GuidedMode.css';
 
@@ -263,6 +264,26 @@ export function StepRecap({ onBack }: StepRecapProps) {
           ? useEnseignantStore.getState().enseignants.filter(e => selectedEnsIds.has(e.id!))
           : useEnseignantStore.getState().enseignants;
 
+        // Nombre d'élèves selon les heures de 3e libérées la semaine du stage
+        const stageParams = scenario.parametres.suiviStage;
+        const selonHeures = !!stageParams?.repartitionSelonHeures;
+        const heuresLiberees = new Map<string, number>();
+        if (selonHeures) {
+          const sansHeures: string[] = [];
+          for (const e of freshEns) {
+            const h = heuresLibereesSemaineStage(e.edt, stageParams?.semaineStage);
+            if (h === undefined) sansHeures.push(`${e.prenom} ${e.nom}`.trim());
+            heuresLiberees.set(e.id!, h ?? 0);
+          }
+          if (sansHeures.length > 0) {
+            setAlertes(prev => [
+              ...prev,
+              `${sansHeures.length} enseignant(s) sans emploi du temps importé n'ont reçu aucun élève : ${sansHeures.join(', ')}.`,
+            ]);
+          }
+        }
+        const capacitesHeures = capacitesSelonHeures(stageGeoInfos.length, heuresLiberees);
+
         const ensGeoInfos = freshEns.map(e => toEnseignantGeoInfo({
           id: e.id!,
           nom: e.nom,
@@ -273,7 +294,10 @@ export function StepRecap({ onBack }: StepRecapProps) {
           lon: e.lon,
           geoStatus: e.geoStatus,
           geoErrorMessage: e.geoErrorMessage,
-          capaciteStage: e.capaciteStage ?? scenario.parametres.suiviStage?.capaciteTuteurDefaut ?? 10,
+          capaciteStage: selonHeures
+            ? Math.min(capacitesHeures.get(e.id!) ?? 0, e.capaciteStage ?? Infinity)
+            : e.capaciteStage ?? stageParams?.capaciteTuteurDefaut ?? 10,
+          heures3eReelles: selonHeures ? heuresLiberees.get(e.id!) ?? 0 : undefined,
           classesEnCharge: e.classesEnCharge,
           stageExclusions: e.stageExclusions,
         }));
@@ -295,7 +319,12 @@ export function StepRecap({ onBack }: StepRecapProps) {
         // Compute route pairs
         setProgressMessage('Calcul des itinéraires (préparation)...');
         setProgressPercent(35);
-        const routeResult = await computeRoutePairs(stageGeoInfos, ensGeoInfos, {
+        // Trajets à calculer : seulement pour ceux qui peuvent prendre des élèves,
+        // et assez de stages pour chacun selon sa part
+        const tuteursPossibles = ensGeoInfos.filter(e => e.capacityMax > 0);
+        const capaciteMax = Math.max(0, ...tuteursPossibles.map(e => e.capacityMax));
+        const routeResult = await computeRoutePairs(stageGeoInfos, tuteursPossibles, {
+          maxCandidatsParEnseignant: Math.min(30, Math.max(10, 2 * capaciteMax)),
           maxDistanceKm: scenario.parametres.suiviStage?.distanceMaxKm || 20,
           collegeGeo: COLLEGE_GEO,
           onProgress: (geoState) => {
@@ -317,7 +346,6 @@ export function StepRecap({ onBack }: StepRecapProps) {
         // === Phase 3: Run the solver ===
         setProgressMessage('Optimisation des affectations...');
         setProgressPercent(90);
-        const stageParams = scenario.parametres.suiviStage;
         const matchingResult = solveStageMatching(stageGeoInfos, ensGeoInfos, routeResult.pairs, {
           distanceMaxKm: stageParams?.distanceMaxKm || 20,
           dureeMaxMin: stageParams?.dureeMaxMin || 45,
@@ -325,6 +353,8 @@ export function StepRecap({ onBack }: StepRecapProps) {
           verbose: true,
           clusterDistanceKm: 1,
           collegeGeo: COLLEGE_GEO,
+          // Selon les heures : chacun vers sa part (au moins sa part arrondie au-dessous)
+          ...(selonHeures ? { equilibrageWeightByHours: true, chargeMinRatio: 1 } : {}),
         });
 
         // Convert to affectations and save

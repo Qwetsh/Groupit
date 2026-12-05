@@ -18,6 +18,7 @@ import type { Scenario, Enseignant, Jury } from '../../../domain/models';
 import { appliquerFiltre, filtreActif, FILTRE_VIDE, type FiltreEnseignants, type TypeCondition } from '../../../domain/enseignantFiltre';
 import { EnseignantFiltreEditor } from '../../enseignant/EnseignantFiltreEditor';
 import { passagesMaxParJury } from '../../../algorithms/timeSlots';
+import { heuresLibereesSemaineStage, lundiSuivant, semaineAouB } from '../../../domain/heuresLiberees';
 import '../GuidedMode.css';
 
 interface StepConfigurationProps {
@@ -222,6 +223,8 @@ export function StepConfiguration({ onNext, onBack, lanceLeCalcul = false }: Ste
   const [dureeMaxMin, setDureeMaxMin] = useState(45);
   const [prioriserPP, setPrioriserPP] = useState(true);
   const [capaciteTuteurDefaut, setCapaciteTuteurDefaut] = useState(10);
+  const [semaineStage, setSemaineStage] = useState(() => lundiSuivant(new Date()));
+  const [repartitionSelonHeures, setRepartitionSelonHeures] = useState(true);
 
   // DnD sensors
   const sensors = useSensors(
@@ -241,6 +244,16 @@ export function StepConfiguration({ onNext, onBack, lanceLeCalcul = false }: Ste
 
   const nbEleves = eleves3e.length;
   const nbSelectedEnseignants = selectedEnseignantIds.size;
+
+  // Heures de 3e libérées la semaine du stage (emploi du temps importé)
+  const heuresStage = useMemo(() => {
+    const choisis = enseignants.filter(e => selectedEnseignantIds.has(e.id!));
+    const avecHeures = choisis.filter(e => heuresLibereesSemaineStage(e.edt, semaineStage) !== undefined);
+    const libres = avecHeures.filter(e => (heuresLibereesSemaineStage(e.edt, semaineStage) ?? 0) > 0);
+    const semaine = semaineAouB(avecHeures.find(e => e.edt?.semaineADu)?.edt?.semaineADu, semaineStage);
+    return { nbChoisis: choisis.length, nbAvecHeures: avecHeures.length, nbLibres: libres.length, semaine };
+  }, [enseignants, selectedEnseignantIds, semaineStage]);
+  const heuresDisponibles = heuresStage.nbAvecHeures > 0;
 
   // Calculate required jurys
   const nbJurysNeeded = useMemo(() =>
@@ -463,6 +476,8 @@ export function StepConfiguration({ onNext, onBack, lanceLeCalcul = false }: Ste
               dureeMaxMin,
               prioriserPP,
               capaciteTuteurDefaut,
+              semaineStage,
+              repartitionSelonHeures: repartitionSelonHeures && heuresDisponibles,
             },
           },
         };
@@ -485,6 +500,7 @@ export function StepConfiguration({ onNext, onBack, lanceLeCalcul = false }: Ste
     addScenario, setGuidedCreatedScenarioId, setActiveScenario, enseignants,
     generateJurysAuto, nbJurysNeeded, enseignantsParJury, suppleants, demiJourneesOral, eleves3e,
     distanceMaxKm, dureeMaxMin, prioriserPP, capaciteTuteurDefaut, onNext,
+    semaineStage, repartitionSelonHeures, heuresDisponibles,
     heureDebutMatin, heureDebutAprem, dureeTiersTemps, distributionCreneaux,
   ]);
 
@@ -1037,6 +1053,34 @@ export function StepConfiguration({ onNext, onBack, lanceLeCalcul = false }: Ste
                   Prioriser les professeurs principaux
                 </label>
                 <p className="form-hint">Les PP seront affectés en priorité aux stages de leurs élèves.</p>
+              </div>
+
+              <div className="form-group">
+                <label htmlFor="semaine-stage">
+                  Semaine du stage
+                  {heuresStage.semaine && <span className="label-count">semaine {heuresStage.semaine}</span>}
+                </label>
+                <input
+                  id="semaine-stage"
+                  type="date"
+                  value={semaineStage}
+                  onChange={(e) => setSemaineStage(e.target.value)}
+                  className="form-input"
+                />
+                <label className="checkbox-label">
+                  <input
+                    type="checkbox"
+                    checked={repartitionSelonHeures && heuresDisponibles}
+                    disabled={!heuresDisponibles}
+                    onChange={(e) => setRepartitionSelonHeures(e.target.checked)}
+                  />
+                  Nombre d'élèves selon les heures libérées
+                </label>
+                <p className="form-hint">
+                  {heuresDisponibles
+                    ? `Chaque enseignant suit un nombre d'élèves proportionnel aux heures de 3e qu'il n'a pas cette semaine-là (${heuresStage.nbLibres} enseignant(s) libéré(s) sur ${heuresStage.nbChoisis}) ; sans heure de 3e, aucun élève. Remplace la capacité par défaut.`
+                    : "Importez l'emploi du temps des enseignants (page Enseignants) pour répartir selon les heures libérées."}
+                </p>
               </div>
             </>
           )}

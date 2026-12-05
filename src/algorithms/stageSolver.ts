@@ -535,10 +535,11 @@ function computeTargetLoads(
     return targets;
   }
 
-  const totalHours = enseignants.reduce((sum, e) => sum + (e.heures3e || 1), 0);
+  // Heures inconnues : poids 1 ; 0 heure : aucune part
+  const totalHours = enseignants.reduce((sum, e) => sum + (e.heures3e ?? 1), 0);
   for (const e of enseignants) {
-    const hours = e.heures3e || 1;
-    targets.set(e.enseignantId, (hours / totalHours) * totalStages);
+    const hours = e.heures3e ?? 1;
+    targets.set(e.enseignantId, totalHours > 0 ? (hours / totalHours) * totalStages : 0);
   }
   return targets;
 }
