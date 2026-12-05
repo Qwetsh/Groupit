@@ -3,10 +3,12 @@
 // ============================================================
 //
 // Principe :
-// 1. Les stages à moins de `clusterDistanceKm` les uns des autres forment un
-//    groupe (même entreprise, même zone d'activité). Un groupe va à un seul
-//    enseignant ; il n'est scindé que si aucun enseignant ne peut le prendre
-//    en entier, et alors en un minimum de morceaux.
+// 1. Un lieu de stage (même adresse, ou même entreprise à moins de
+//    `clusterDistanceKm`) va à un seul enseignant. C'est la règle prioritaire :
+//    elle passe avant la capacité (un lieu de 8 élèves va à un enseignant qui
+//    n'a rien d'autre, même si sa capacité est de 6). Un lieu n'est scindé
+//    qu'en dernier recours (trajet, option, exclusion), en un minimum de
+//    morceaux. Des entreprises voisines restent des lieux distincts.
 // 2. Si la position du collège est connue, le trajet compté est le DÉTOUR :
 //    collège → stage → domicile, moins le trajet direct collège → domicile.
 //    Un stage situé sur la route d'un enseignant ne lui coûte presque rien,
@@ -479,7 +481,7 @@ function checkHardConstraints(
 }
 
 // ============================================================
-// GROUPES - Stages au même endroit (< clusterDistanceKm)
+// GROUPES - Un groupe = un lieu de stage
 // ============================================================
 
 /** Adresse comparable : casse, accents, ponctuation et espaces ignorés */
@@ -488,53 +490,28 @@ function addressKey(address: string | undefined): string {
 }
 
 /**
- * Regroupe les stages géographiquement proches (< clusterDistanceKm du
- * représentant). Un stage sans coordonnées rejoint le groupe d'un stage à la
- * même adresse (normalisée), localisé ou non : deux élèves au même endroit
- * restent chez le même enseignant même si le géocodage a échoué.
+ * Un groupe par lieu de stage : même adresse (localisée ou non), ou même
+ * entreprise à moins de `sameCompanyMaxKm`. Les mêmes lieux que ceux de
+ * l'alerte « lieux partagés ». La proximité seule ne regroupe pas : des
+ * commerces voisins sont des lieux distincts (la tournée les rapproche).
  */
-function buildClusters(stages: StageGeoInfo[], maxDistanceKm: number): StageCluster[] {
-  const clusters: StageCluster[] = [];
-  const assigned = new Set<string>();
+function buildClusters(stages: StageGeoInfo[], sameCompanyMaxKm: number): StageCluster[] {
+  return groupSamePlace(stages, sameCompanyMaxKm).map(group => ({
+    id: group[0].stageId,
+    stages: group,
+    representative: group.find(s => s.geo) ?? group[0],
+  }));
+}
 
-  for (const stage of stages) {
-    if (assigned.has(stage.stageId) || !stage.geo) continue;
+/**
+ * Capacité, sauf pour un lieu plus grand qu'elle : il va quand même, entier,
+ * à un enseignant qui n'a aucun autre stage (règle « un lieu = un enseignant »).
+ */
+const OVER_CAPACITY_PENALTY = 1000; // par élève au-delà de la capacité
 
-    const cluster: StageGeoInfo[] = [stage];
-    assigned.add(stage.stageId);
-    for (const other of stages) {
-      if (assigned.has(other.stageId) || !other.geo) continue;
-      if (distanceBetween(stage.geo, other.geo) <= maxDistanceKm) {
-        cluster.push(other);
-        assigned.add(other.stageId);
-      }
-    }
-    clusters.push({ id: stage.stageId, stages: cluster, representative: stage });
-  }
-
-  const byAddress = new Map<string, StageCluster>();
-  for (const cluster of clusters) {
-    for (const s of cluster.stages) {
-      const key = addressKey(s.address);
-      if (key && !byAddress.has(key)) byAddress.set(key, cluster);
-    }
-  }
-
-  for (const stage of stages) {
-    if (assigned.has(stage.stageId)) continue;
-    assigned.add(stage.stageId);
-    const key = addressKey(stage.address);
-    const existing = key ? byAddress.get(key) : undefined;
-    if (existing) {
-      existing.stages.push(stage);
-      continue;
-    }
-    const cluster: StageCluster = { id: stage.stageId, stages: [stage], representative: stage };
-    clusters.push(cluster);
-    if (key) byAddress.set(key, cluster);
-  }
-
-  return clusters;
+function fitsCapacity(ens: EnseignantGeoInfo, loadWithoutUnit: number, unitSize: number): boolean {
+  if (loadWithoutUnit + unitSize <= ens.capacityMax) return true;
+  return ens.capacityMax > 0 && loadWithoutUnit === 0;
 }
 
 // ============================================================
@@ -658,7 +635,7 @@ function scoreUnit(
   loadExcludingUnit: number,
   stageById: Map<string, StageGeoInfo>
 ): number | null {
-  if (loadExcludingUnit + unit.length > ens.capacityMax) return null;
+  if (!fitsCapacity(ens, loadExcludingUnit, unit.length)) return null;
 
   const exclude = new Set(unit.map(s => s.stageId));
   let total = 0;
@@ -673,7 +650,9 @@ function scoreUnit(
     const scoring = buildScoringCtx(ctx, stage, ens, detour, tourneeKm);
     total += computeCandidateScore(pair, loadExcludingUnit, ctx.avgLoad, ctx.opts, scoring);
   }
-  return total;
+  // Dépasser la capacité n'est permis que pour garder un lieu entier, et
+  // seulement si aucun enseignant ne peut le prendre sans dépasser.
+  return total + OVER_CAPACITY_PENALTY * Math.max(0, loadExcludingUnit + unit.length - ens.capacityMax);
 }
 
 // ============================================================
@@ -747,6 +726,25 @@ function greedyAssignment(
 ): void {
   const pending = new Set(ctx.clusters);
   const NO_ALTERNATIVE = 1e6;
+
+  // Les lieux plus grands que la plus petite capacité passent d'abord, du
+  // plus gros au plus petit : ils ne tiennent entiers que chez un enseignant
+  // encore vide (ou de grande capacité), qu'il faut leur garder.
+  const capacities = ctx.enseignants.map(e => e.capacityMax).filter(c => c > 0);
+  const smallestCapacity = capacities.length > 0 ? Math.min(...capacities) : 0;
+  const bigPlaces = ctx.clusters
+    .filter(c => c.stages.length > smallestCapacity)
+    .sort((a, b) => b.stages.length - a.stages.length);
+  for (const cluster of bigPlaces) {
+    let best: { ens: EnseignantGeoInfo; score: number } | null = null;
+    for (const ens of ctx.enseignants) {
+      const score = scoreUnit(ctx, state, ens, cluster.stages, loadOf(state, ens.enseignantId), stageById);
+      if (score !== null && (!best || score < best.score)) best = { ens, score };
+    }
+    if (!best) continue; // personne ne peut le prendre entier : traité plus bas
+    assignStages(state, cluster.stages, best.ens.enseignantId);
+    pending.delete(cluster);
+  }
 
   while (pending.size > 0) {
     let pick: { cluster: StageCluster; ens: EnseignantGeoInfo; regret: number } | null = null;
@@ -898,8 +896,8 @@ function trySwaps(
       for (const v of unitsByEns.get(idB) ?? []) {
         const loadA = loadOf(state, idA);
         const loadB = loadOf(state, idB);
-        if (loadA - u.length + v.length > ensA.capacityMax) continue;
-        if (loadB - v.length + u.length > ensB.capacityMax) continue;
+        if (!fitsCapacity(ensA, loadA - u.length, v.length)) continue;
+        if (!fitsCapacity(ensB, loadB - v.length, u.length)) continue;
         if (!keepsMinimum(ctx, state, idA, v.length - u.length)) continue;
         if (!keepsMinimum(ctx, state, idB, u.length - v.length)) continue;
 
@@ -1100,7 +1098,7 @@ function consolidatePlaces(
           const inCluster = new Set(cluster.stages.map(s => s.stageId));
           for (const v of currentUnits(ctx, state)) {
             if (state.affectations.get(v[0].stageId) !== idR || inCluster.has(v[0].stageId)) continue;
-            if (loadOf(state, idR) - v.length + partS.length > ensR.capacityMax) continue;
+            if (!fitsCapacity(ensR, loadOf(state, idR) - v.length, partS.length)) continue;
             if (!keepsMinimum(ctx, state, idR, partS.length - v.length)) continue;
             const atR = scoreAt(idR, v);
             unassignStages(state, v, idR);
@@ -1180,7 +1178,7 @@ function insertWithEjection(
     }
 
     for (const v of unitsByEns.get(idB) ?? []) {
-      if (loadOf(state, idB) - v.length + unit.length > ensB.capacityMax) continue;
+      if (!fitsCapacity(ensB, loadOf(state, idB) - v.length, unit.length)) continue;
       if (!keepsMinimum(ctx, state, idB, unit.length - v.length)) continue;
       const vCurrent = scoreUnit(ctx, state, ensB, v, loadOf(state, idB) - v.length, stageById) ?? 0;
 
@@ -1256,19 +1254,24 @@ function assignRemainingWhole(
   state: SolverState,
   clusters: StageCluster[],
   isCandidate: (ens: EnseignantGeoInfo, stage: StageGeoInfo) => boolean,
-  rank: (a: EnseignantGeoInfo, b: EnseignantGeoInfo, stage: StageGeoInfo) => number
+  rank: (a: EnseignantGeoInfo, b: EnseignantGeoInfo, stage: StageGeoInfo) => number,
+  allowOverflow: boolean
 ): number {
   let count = 0;
   for (const cluster of clusters) {
     const remaining = cluster.stages.filter(s => !state.affectations.has(s.stageId));
     if (remaining.length === 0) continue;
 
+    const overflows = (e: EnseignantGeoInfo) =>
+      Number(loadOf(state, e.enseignantId) + remaining.length > e.capacityMax);
     const whole = ctx.enseignants
       .filter(e =>
-        loadOf(state, e.enseignantId) + remaining.length <= e.capacityMax &&
+        (allowOverflow || !overflows(e)) &&
+        fitsCapacity(e, loadOf(state, e.enseignantId), remaining.length) &&
         remaining.every(s => isCandidate(e, s))
       )
-      .sort((a, b) => rank(a, b, cluster.representative));
+      // Dépasser sa capacité (lieu trop gros) seulement si personne n'a la place
+      .sort((a, b) => overflows(a) - overflows(b) || rank(a, b, cluster.representative));
     if (whole.length > 0) {
       assignStages(state, remaining, whole[0].enseignantId);
       count += remaining.length;
@@ -1342,7 +1345,8 @@ function fallbackCollegeAssignment(ctx: SolverContext, state: SolverState): numb
       const db = estimateDetourKm(college, b.homeGeo!, stage.geo!);
       if (Math.abs(da - db) > 0.5) return da - db;
       return (b.capacityMax - loadOf(state, b.enseignantId)) - (a.capacityMax - loadOf(state, a.enseignantId));
-    }
+    },
+    false // dépasser une capacité : seulement au repli final, qui voit tous les enseignants
   );
 
   if (ctx.opts.verbose) {
@@ -1360,7 +1364,8 @@ function fallbackRandomAssignment(ctx: SolverContext, state: SolverState): numbe
   const count =
     assignRemainingWhole(
       ctx, state, ctx.clusters, eligible,
-      (a, b) => loadOf(state, a.enseignantId) - loadOf(state, b.enseignantId)
+      (a, b) => loadOf(state, a.enseignantId) - loadOf(state, b.enseignantId),
+      true
     ) + assignRemainingSplit(ctx, state, eligible);
 
   if (ctx.opts.verbose) {
@@ -1414,7 +1419,7 @@ export function solveStageMatching(
   const stageById = new Map(stages.map(s => [s.stageId, s]));
 
   if (opts.verbose && clusters.length < stages.length) {
-    console.log(`[StageSolver] Groupes: ${stages.length} stages → ${clusters.length} lieux (distance < ${opts.clusterDistanceKm ?? 1}km)`);
+    console.log(`[StageSolver] Groupes: ${stages.length} stages → ${clusters.length} lieux`);
   }
 
   const state = createState(enseignants);

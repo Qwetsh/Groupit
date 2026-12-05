@@ -49,10 +49,10 @@ function makePair(stageId: string, enseignantId: string, distanceKm: number, dur
 
 describe('Stage Solver - Clustering', () => {
   it('affecte les stages au même endroit au même enseignant', () => {
-    // Deux stages exactement au même endroit (même coordonnées)
+    // Deux stages à la même adresse
     const stages = [
-      makeStage('s1', 48.8584, 2.2945),
-      makeStage('s2', 48.8584, 2.2945),
+      makeStage('s1', 48.8584, 2.2945, { address: '5 avenue Anatole France, Paris' }),
+      makeStage('s2', 48.8584, 2.2945, { address: '5 Avenue Anatole-France Paris' }),
     ];
     const enseignants = [
       makeEnseignant('e1', 48.86, 2.30),
@@ -77,32 +77,42 @@ describe('Stage Solver - Clustering', () => {
     expect(ens1).toBe(ens2);
   });
 
-  it('affecte les stages à moins de 1km au même enseignant', () => {
-    // ~500m d'écart (Paris)
+  it('même entreprise, adresse écrite autrement, à moins de 1 km : même enseignant', () => {
     const stages = [
-      makeStage('s1', 48.8584, 2.2945),
-      makeStage('s2', 48.8620, 2.2945), // ~400m au nord
+      makeStage('s1', 48.8584, 2.2945, { nomEntreprise: 'Mairie de Woippy', address: '1 place de la Mairie' }),
+      makeStage('s2', 48.8620, 2.2945, { nomEntreprise: 'MAIRIE DE WOIPPY', address: 'Hôtel de ville' }), // ~400 m
     ];
+    // Capacité 1 : sans la règle « un lieu = un enseignant », le lieu serait partagé
     const enseignants = [
-      makeEnseignant('e1', 48.86, 2.30),
-      makeEnseignant('e2', 48.87, 2.35),
+      makeEnseignant('e1', 48.86, 2.30, { capacityMax: 1 }),
+      makeEnseignant('e2', 48.87, 2.35, { capacityMax: 1 }),
     ];
-    const pairs = [
-      makePair('s1', 'e1', 2, 5),
-      makePair('s1', 'e2', 8, 15),
-      makePair('s2', 'e1', 2, 5),
-      makePair('s2', 'e2', 8, 15),
-    ];
+    const pairs = stages.flatMap(s => [makePair(s.stageId, 'e1', 2, 5), makePair(s.stageId, 'e2', 8, 15)]);
 
-    const result = solveStageMatching(stages, enseignants, pairs, {
-      clusterDistanceKm: 1,
-      useLocalSearch: false,
-    });
+    const result = solveStageMatching(stages, enseignants, pairs, { clusterDistanceKm: 1, chargeMinRatio: 0 });
 
     expect(result.affectations).toHaveLength(2);
-    const ens1 = result.affectations.find(a => a.stageId === 's1')!.enseignantId;
-    const ens2 = result.affectations.find(a => a.stageId === 's2')!.enseignantId;
-    expect(ens1).toBe(ens2);
+    expect(new Set(result.affectations.map(a => a.enseignantId)).size).toBe(1);
+    expect(result.stats.groupesScindes).toBe(0);
+  });
+
+  it('des entreprises voisines restent des lieux distincts', () => {
+    // Même rue, adresses et entreprises différentes, capacité 1 chacun
+    const stages = [
+      makeStage('s1', 49.2, 6.2, { nomEntreprise: 'Boulangerie', address: '2 rue du Commerce' }),
+      makeStage('s2', 49.2, 6.2005, { nomEntreprise: 'Pharmacie', address: '4 rue du Commerce' }),
+    ];
+    const enseignants = [
+      makeEnseignant('e1', 49.21, 6.2, { capacityMax: 1 }),
+      makeEnseignant('e2', 49.19, 6.2, { capacityMax: 1 }),
+    ];
+    const pairs = stages.flatMap(s => [makePair(s.stageId, 'e1', 2, 4), makePair(s.stageId, 'e2', 2, 4)]);
+
+    const result = solveStageMatching(stages, enseignants, pairs, { chargeMinRatio: 0 });
+
+    expect(result.affectations).toHaveLength(2);
+    expect(new Set(result.affectations.map(a => a.enseignantId)).size).toBe(2);
+    expect(result.stats.groupesScindes).toBe(0);
   });
 
   it('sépare les stages à plus de 1km', () => {
@@ -136,11 +146,7 @@ describe('Stage Solver - Clustering', () => {
 
   it('respecte la capacité pour un cluster entier', () => {
     // 3 stages au même endroit mais capacité max = 2
-    const stages = [
-      makeStage('s1', 48.8584, 2.2945),
-      makeStage('s2', 48.8584, 2.2945),
-      makeStage('s3', 48.8584, 2.2945),
-    ];
+    const stages = ['s1', 's2', 's3'].map(id => makeStage(id, 48.8584, 2.2945, { address: 'Lieu commun' }));
     const enseignants = [
       makeEnseignant('e1', 48.86, 2.30, { capacityMax: 2 }),
       makeEnseignant('e2', 48.87, 2.35, { capacityMax: 3 }),
@@ -162,6 +168,25 @@ describe('Stage Solver - Clustering', () => {
     const allSameEns = ensIds.every(id => id === ensIds[0]);
     expect(allSameEns).toBe(true);
     expect(ensIds[0]).toBe('e2'); // Seul e2 a la capacité pour 3
+  });
+
+  it('un lieu plus gros que toutes les capacités va entier à un seul enseignant', () => {
+    // La mairie : 8 élèves, capacité 6 → un seul enseignant quand même
+    const mairie = Array.from({ length: 8 }, (_, i) => makeStage(`m${i}`, 49.2, 6.2, { address: 'Mairie' }));
+    const autres = Array.from({ length: 4 }, (_, i) => makeStage(`a${i}`, 49.25 + i * 0.03, 6.2));
+    const stages = [...autres, ...mairie];
+    const enseignants = ['e1', 'e2', 'e3'].map((id, i) => makeEnseignant(id, 49.21 + i * 0.02, 6.2, { capacityMax: 6 }));
+    const pairs = stages.flatMap(s => enseignants.map(e => makePair(s.stageId, e.enseignantId, 4, 8)));
+
+    const result = solveStageMatching(stages, enseignants, pairs, { useLocalSearch: true });
+
+    expect(result.affectations).toHaveLength(12);
+    const tenants = new Set(mairie.map(s => result.affectations.find(a => a.stageId === s.stageId)!.enseignantId));
+    expect(tenants.size).toBe(1);
+    expect(result.stats.groupesScindes).toBe(0);
+    // L'enseignant de la mairie n'a rien d'autre
+    const [tenant] = tenants;
+    expect(result.stats.chargeParEnseignant[tenant]).toBe(8);
   });
 
   it('gère les stages sans coordonnées comme des singletons', () => {
@@ -609,8 +634,10 @@ describe('Stage Solver - Détour', () => {
 // ============================================================
 
 describe('Stage Solver - Groupes indissociables', () => {
+  const lieu = (id: string, lat = 49.2, lon = 6.2) => makeStage(id, lat, lon, { address: 'Lieu commun' });
+
   it('la recherche locale ne scinde jamais un groupe pour équilibrer', () => {
-    const stages = [makeStage('s1', 49.2, 6.2), makeStage('s2', 49.2, 6.2), makeStage('s3', 49.2, 6.2)];
+    const stages = [lieu('s1'), lieu('s2'), lieu('s3')];
     const enseignants = [makeEnseignant('e1', 49.21, 6.2), makeEnseignant('e2', 49.19, 6.2)];
     const pairs = stages.flatMap(s => [makePair(s.stageId, 'e1', 5, 10), makePair(s.stageId, 'e2', 5, 10)]);
 
@@ -622,20 +649,37 @@ describe('Stage Solver - Groupes indissociables', () => {
     expect(result.stats.groupesScindes).toBe(0);
   });
 
-  it('un groupe trop gros pour un seul enseignant est scindé en un minimum de morceaux', () => {
-    const stages = Array.from({ length: 5 }, (_, i) => makeStage(`s${i}`, 49.2, 6.2));
+  it('un groupe plus gros que la capacité reste chez un seul enseignant', () => {
+    const stages = Array.from({ length: 5 }, (_, i) => lieu(`s${i}`));
     const enseignants = ['e1', 'e2', 'e3'].map(id => makeEnseignant(id, 49.21, 6.2, { capacityMax: 3 }));
     const pairs = stages.flatMap(s => enseignants.map(e => makePair(s.stageId, e.enseignantId, 5, 10)));
 
     const result = solveStageMatching(stages, enseignants, pairs, { useLocalSearch: true });
 
     expect(result.affectations).toHaveLength(5);
+    expect(new Set(result.affectations.map(a => a.enseignantId)).size).toBe(1);
+    expect(result.stats.groupesScindes).toBe(0);
+  });
+
+  it('un groupe que personne ne peut prendre en entier est scindé en un minimum de morceaux', () => {
+    // e1 ne peut pas suivre l'élève de s0, e2 celui de s1 : aucun ne peut tout prendre
+    const stages = Array.from({ length: 4 }, (_, i) => lieu(`s${i}`));
+    const enseignants = [
+      makeEnseignant('e1', 49.21, 6.2, { exclusions: [{ type: 'eleve', value: 'eleve-s0' }] }),
+      makeEnseignant('e2', 49.21, 6.2, { exclusions: [{ type: 'eleve', value: 'eleve-s1' }] }),
+      makeEnseignant('e3', 49.21, 6.2, { exclusions: [{ type: 'eleve', value: 'eleve-s1' }] }),
+    ];
+    const pairs = stages.flatMap(s => enseignants.map(e => makePair(s.stageId, e.enseignantId, 5, 10)));
+
+    const result = solveStageMatching(stages, enseignants, pairs, { useLocalSearch: true, chargeMinRatio: 0 });
+
+    expect(result.affectations).toHaveLength(4);
     expect(new Set(result.affectations.map(a => a.enseignantId)).size).toBe(2);
     expect(result.stats.groupesScindes).toBe(1);
   });
 
   it('vérifie les exclusions pour chaque élève du groupe, pas seulement le premier', () => {
-    const stages = [makeStage('s1', 49.2, 6.2), makeStage('s2', 49.2, 6.2)];
+    const stages = [lieu('s1'), lieu('s2')];
     const enseignants = [
       makeEnseignant('eProche', 49.2, 6.2, { exclusions: [{ type: 'eleve', value: 'eleve-s2' }] }),
       makeEnseignant('eLoin', 49.3, 6.2),
@@ -652,7 +696,7 @@ describe('Stage Solver - Groupes indissociables', () => {
   });
 
   it('un stage du groupe sans trajet calculé reprend celui du groupe (pas de repli)', () => {
-    const stages = [makeStage('s1', 49.2, 6.2), makeStage('s2', 49.2005, 6.2)];
+    const stages = [lieu('s1'), lieu('s2', 49.2005)];
     const enseignants = [makeEnseignant('e1', 49.21, 6.2)];
     const result = solveStageMatching(stages, enseignants, [makePair('s1', 'e1', 2, 4)]);
 
@@ -789,7 +833,7 @@ describe('Relecture - score du détour sans plafond', () => {
 describe('Relecture - replis', () => {
   it('un groupe en repli reste entier chez un enseignant qui peut tout prendre', () => {
     // 3 stages au même endroit, 16 km au nord du collège, aucun trajet calculé
-    const stages = ['s1', 's2', 's3'].map(id => makeStage(id, 49.30, 6.1375));
+    const stages = ['s1', 's2', 's3'].map(id => makeStage(id, 49.30, 6.1375, { address: 'Lieu commun' }));
     const enseignants = [
       makeEnseignant('eNord', 49.40, 6.1375, { capacityMax: 2 }), // dans le cône, mais trop petit
       makeEnseignant('eSud', 48.95, 6.1375, { capacityMax: 5 }),
@@ -818,29 +862,31 @@ describe('Relecture - statistiques et capacité', () => {
   });
 });
 
-describe('Relecture - minimum et lieux déjà partagés', () => {
-  // 10 élèves au même endroit : trop pour un seul enseignant (capacité 7)
-  const stages = Array.from({ length: 10 }, (_, i) => makeStage(`s${i}`, 49.2, 6.2));
+describe('Relecture - minimum et lieux', () => {
+  // 10 élèves au même endroit : plus que la capacité (7)
+  const stages = Array.from({ length: 10 }, (_, i) => makeStage(`s${i}`, 49.2, 6.2, { address: 'Lieu commun' }));
   const enseignants = ['eA', 'eB', 'eC'].map(id => makeEnseignant(id, 49.21, 6.2, { capacityMax: 7 }));
   const pairs = stages.flatMap(s => [
     makePair(s.stageId, 'eA', 1, 2), makePair(s.stageId, 'eB', 1, 2), makePair(s.stageId, 'eC', 3, 5),
   ]);
   const base = { poidsEquilibrage: 0, useLocalSearch: true };
 
-  it('sans minimum, le lieu est partagé entre deux enseignants seulement', () => {
+  it('un lieu plus gros que la capacité va entier à un enseignant proche', () => {
     const result = solveStageMatching(stages, enseignants, pairs, { ...base, chargeMinRatio: 0 });
+    expect(result.affectations).toHaveLength(10);
+    expect(new Set(result.affectations.map(a => a.enseignantId)).size).toBe(1);
     expect(result.stats.chargeParEnseignant['eC']).toBe(0);
   });
 
-  it("un lieu déjà partagé n'accueille pas un enseignant de plus pour un minimum", () => {
+  it("un lieu n'est pas scindé pour donner un minimum aux autres", () => {
     const result = solveStageMatching(stages, enseignants, pairs, { ...base, chargeMinRatio: 0.5 });
     expect(result.affectations).toHaveLength(10);
-    expect(new Set(result.affectations.map(a => a.enseignantId)).size).toBe(2);
+    expect(new Set(result.affectations.map(a => a.enseignantId)).size).toBe(1);
   });
 
   it('un enseignant sous son minimum reprend une part entière, celui qui la cède se complète ailleurs', () => {
     // Lieu L (3 élèves) près de eA et eB ; M et N au nord, près de eC.
-    const L = ['l1', 'l2', 'l3'].map(id => makeStage(id, 49.2, 6.2));
+    const L = ['l1', 'l2', 'l3'].map(id => makeStage(id, 49.2, 6.2, { address: 'Lieu L' }));
     const M = makeStage('m1', 49.5, 6.2);
     const N = makeStage('n1', 49.6, 6.2);
     const ens = [
@@ -963,7 +1009,7 @@ describe('Lieux - regroupement prioritaire', () => {
     // eA a 6 stages isolés proches (capacité 7) et un lieu de 2 élèves près de chez lui.
     // eB peut reprendre les stages isolés, pas le lieu ; eC (capacité 1) peut prendre 1 élève du lieu.
     const isoles = Array.from({ length: 6 }, (_, i) => makeStage(`i${i}`, 49.0 + i * 0.05, 6.5));
-    const lieu = [makeStage('l1', 49.2, 6.2), makeStage('l2', 49.2, 6.2)];
+    const lieu = [makeStage('l1', 49.2, 6.2, { address: 'Lieu' }), makeStage('l2', 49.2, 6.2, { address: 'Lieu' })];
     const ens = [
       makeEnseignant('eA', 49.21, 6.2, { capacityMax: 7 }),
       makeEnseignant('eB', 49.1, 6.5, { capacityMax: 7 }),

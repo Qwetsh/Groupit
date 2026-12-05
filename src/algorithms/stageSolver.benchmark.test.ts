@@ -81,18 +81,18 @@ function generateScenario(seed: number, nStages = 120, nEns = 25): Scenario {
   const towns = Array.from({ length: 14 }, () => offset(COLLEGE, 2 + rand() * 26, rand() * 2 * Math.PI));
 
   // Entreprises : certaines accueillent plusieurs élèves (lieux partagés)
-  const companies: GeoPoint[] = [];
+  const companies: Array<{ geo: GeoPoint; address: string }> = [];
   const stages: StageGeoInfo[] = [];
   for (let i = 0; i < nStages; i++) {
-    let geo: GeoPoint;
+    let company: { geo: GeoPoint; address: string };
     if (companies.length > 0 && rand() < 0.3) {
-      geo = companies[Math.floor(rand() * companies.length)];
+      company = companies[Math.floor(rand() * companies.length)];
     } else {
       const town = rand() < 0.25 ? COLLEGE : towns[Math.floor(rand() * towns.length)];
-      geo = offset(town, rand() * 2.5, rand() * 2 * Math.PI);
-      companies.push(geo);
+      company = { geo: offset(town, rand() * 2.5, rand() * 2 * Math.PI), address: `Entreprise ${i}` };
+      companies.push(company);
     }
-    stages.push({ stageId: `s${i}`, eleveId: `e${i}`, address: `Entreprise ${i}`, geo, geoStatus: 'ok' });
+    stages.push({ stageId: `s${i}`, eleveId: `e${i}`, address: company.address, geo: company.geo, geoStatus: 'ok' });
   }
 
   // Domiciles : 60 % proches (3-15 km), 40 % éloignés (15-40 km)
@@ -198,7 +198,7 @@ interface Metrics {
   replis: number;
   detourTotal: number;   // sur l'ensemble F des stages que l'optimum sait affecter
   surLaRoute: number;    // % de stages avec détour ≤ 5 min
-  lieuxPartages: number; // enseignants en trop sur un même lieu (< 1 km), au-delà du minimum
+  lieuxPartages: number; // enseignants en trop sur un même lieu (même entreprise) : un seul attendu
   deplacements: number;  // total des déplacements distincts (tournées à 3 km)
   ecartTypeCharge: number;
   chargeMax: number;
@@ -218,20 +218,16 @@ function measure(sc: Scenario, assignment: Map<string, string>, replis: number, 
     if (d <= 5) surLaRoute++;
   }
 
-  // Profs en trop sur un lieu (stages à moins de 1 km, groupés comme dans
-  // l'algorithme) : au-delà du minimum imposé par la capacité
-  const capaciteMax = Math.max(...sc.enseignants.map(e => e.capacityMax));
+  // Profs en trop sur un lieu (même entreprise) : la règle veut un seul
+  // enseignant par lieu, même au-delà de la capacité
   let lieuxPartages = 0;
-  const used = new Set<string>();
+  const teachersByPlace = new Map<string, Set<string>>();
   for (const s of sc.stages) {
-    if (used.has(s.stageId)) continue;
-    const group = sc.stages.filter(o =>
-      !used.has(o.stageId) && haversineDistance(s.geo!.lat, s.geo!.lon, o.geo!.lat, o.geo!.lon) <= 1
-    );
-    group.forEach(o => used.add(o.stageId));
-    const teachers = new Set(group.map(o => assignment.get(o.stageId)).filter(Boolean));
-    lieuxPartages += Math.max(0, teachers.size - Math.ceil(group.length / capaciteMax));
+    const id = assignment.get(s.stageId);
+    if (!id) continue;
+    teachersByPlace.set(s.address, (teachersByPlace.get(s.address) ?? new Set()).add(id));
   }
+  for (const teachers of teachersByPlace.values()) lieuxPartages += teachers.size - 1;
 
   const byEns = new Map<string, GeoPoint[]>();
   for (const s of sc.stages) {
@@ -397,12 +393,11 @@ describe.skipIf(!process.env.BENCH)('Banc d\'essai - affectation des stages', ()
     }));
     console.table(table);
 
-    // Garde-fous : groupes gardés ensemble (un lieu déjà partagé peut céder un
-    // élève pour le minimum par enseignant), personne sans élève, détour
+    // Garde-fous : un seul enseignant par lieu, personne sans élève, détour
     // raisonnable face à la borne
     const nouvelle = rows.get('Nouvelle version')!;
     const borne = rows.get('Optimum détour (borne)')!;
-    expect(avg(nouvelle, 'lieuxPartages')).toBeLessThanOrEqual(2);
+    expect(avg(nouvelle, 'lieuxPartages')).toBe(0);
     expect(Math.min(...nouvelle.map(m => m.chargeMin))).toBeGreaterThanOrEqual(1);
     expect(avg(nouvelle, 'detourTotal')).toBeLessThan(1.5 * avg(borne, 'detourTotal'));
   });
