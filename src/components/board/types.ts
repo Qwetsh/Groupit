@@ -197,6 +197,11 @@ export interface DroppableEnseignantTileProps {
   hasEleveInClass?: boolean;
   /** Heures de 3e de l'enseignant (pour indicateur de charge) */
   heures3e?: number;
+  /**
+   * Répartition selon les heures libérées : heures de 3e libérées la
+   * semaine du stage, part juste (N × h / H) et maximum (arrondi au-dessus).
+   */
+  partHeures?: { heures: number; part: number; max: number };
   /** Afficher la couleur selon le sexe */
   showGenderColor?: boolean;
   draggedEleveClasse?: string | null;

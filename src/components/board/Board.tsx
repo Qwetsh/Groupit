@@ -225,19 +225,25 @@ export const Board: React.FC = () => {
   // Répartition selon les heures libérées : capacités comme au calcul
   // (part des heures de 3e libérées la semaine du stage, 0 sans heure).
   const suiviStage = activeScenario?.parametres?.suiviStage;
-  const capacitesHeures = useMemo(() => {
+  const repartitionHeures = useMemo(() => {
     if (!isStageScenario || !suiviStage?.repartitionSelonHeures) return null;
     const heures = new Map<string, number>();
     for (const e of scenarioEnseignants) {
       if (e.id) heures.set(e.id, heuresLibereesSemaineStage(e.edt, suiviStage.semaineStage) ?? 0);
     }
     const nbStages = affectations.filter(a => a.scenarioId === activeScenario?.id && !a.juryId).length;
+    const totalHeures = [...heures.values()].reduce((s, h) => s + h, 0);
     const caps = capacitesSelonHeures(nbStages, heures);
     for (const e of scenarioEnseignants) {
       if (e.id && e.capaciteStage !== undefined) caps.set(e.id, Math.min(caps.get(e.id) ?? 0, e.capaciteStage));
     }
-    return caps;
+    const parts = new Map<string, { heures: number; part: number; max: number }>();
+    for (const [id, h] of heures) {
+      parts.set(id, { heures: h, part: totalHeures > 0 ? (nbStages * h) / totalHeures : 0, max: caps.get(id) ?? 0 });
+    }
+    return { caps, parts };
   }, [isStageScenario, suiviStage, scenarioEnseignants, affectations, activeScenario]);
+  const capacitesHeures = repartitionHeures?.caps ?? null;
 
   // Displayed enseignants (includes those with existing affectations)
   const displayedEnseignants = useMemo(() => {
@@ -1060,6 +1066,7 @@ export const Board: React.FC = () => {
                       distancesByEleve={distancesByEleveFromEnseignant}
                       hasEleveInClass={enseignantsWithDraggedEleveClass.has(enseignant.id!)}
                       heures3e={heures3eParEnseignant.get(enseignant.id!)}
+                      partHeures={repartitionHeures?.parts.get(enseignant.id!)}
                       showGenderColor={showGenderColor}
                       draggedEleveClasse={draggedEleveClasse}
                       showClasse={showClasse}
