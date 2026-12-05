@@ -307,7 +307,7 @@ export interface StageMatchingOptions {
   detourMaxMin?: number;
 
   // Clustering
-  clusterDistanceKm?: number;     // Distance max pour regrouper les stages (défaut: 1km)
+  clusterDistanceKm?: number;     // Même entreprise à moins de cette distance = même lieu (défaut: 1km)
   tourneeDistanceKm?: number;     // Rayon dans lequel deux stages forment une tournée (défaut: 3km)
 
   // Équilibrage pondéré par heures
@@ -343,7 +343,7 @@ export const DEFAULT_STAGE_MATCHING_OPTIONS: StageMatchingOptions = {
   dureeMaxMin: 60,
   distanceMaxKm: 50,
   detourMaxMin: 10,
-  clusterDistanceKm: 1,           // Regrouper les stages à moins de 1km
+  clusterDistanceKm: 1,           // Même entreprise à moins de 1km = même lieu
   tourneeDistanceKm: 3,
   equilibrageWeightByHours: false, // Équilibrage simple par défaut
   chargeMinRatio: 0.5,
