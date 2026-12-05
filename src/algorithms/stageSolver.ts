@@ -1600,34 +1600,83 @@ export function solveStageMatching(
 // ============================================================
 
 export interface SharedStagePlace {
-  /** Stages du lieu (à moins de `clusterDistanceKm`, ou même adresse) */
+  /** Stages du lieu : même entreprise ou même adresse */
   stages: StageGeoInfo[];
   /** Répartition du lieu par enseignant, la plus grosse part d'abord */
   parEnseignant: Array<{ enseignantId: string; stages: StageGeoInfo[] }>;
 }
 
+const FORMES_JURIDIQUES = /\b(sarl|sasu|sas|eurl|sa|sci|ste|societe|ets|etablissements?)\b/g;
+
+/** Nom d'entreprise comparable : « S.A.R.L. Boulangerie Frat » → « boulangerie frat ». */
+function companyKey(name: string | undefined): string {
+  return (name ?? '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[̀-ͯ]/g, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .replace(FORMES_JURIDIQUES, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 /**
- * Lieux de stage dont les élèves sont suivis par plusieurs enseignants,
- * selon le même regroupement que l'algorithme (stages à moins de
- * `clusterDistanceKm`, ou à la même adresse s'ils ne sont pas localisés).
- * Seuls les stages affectés comptent.
+ * Regroupe les stages qui sont au même endroit : même adresse (normalisée),
+ * ou même entreprise à moins de `sameCompanyMaxKm` (adresse écrite
+ * autrement). Deux entreprises voisines restent deux lieux : la proximité
+ * seule ne suffit pas (zone commerciale, rue commerçante).
+ */
+function groupSamePlace(stages: StageGeoInfo[], sameCompanyMaxKm: number): StageGeoInfo[][] {
+  const parent = stages.map((_, i) => i);
+  const find = (i: number): number => (parent[i] === i ? i : (parent[i] = find(parent[i])));
+  const union = (i: number, j: number) => { parent[find(i)] = find(j); };
+
+  const addresses = stages.map(st => addressKey(st.address));
+  const companies = stages.map(st => companyKey(st.nomEntreprise));
+  for (let i = 0; i < stages.length; i++) {
+    for (let j = i + 1; j < stages.length; j++) {
+      if (addresses[i] && addresses[i] === addresses[j]) {
+        union(i, j);
+        continue;
+      }
+      const gi = stages[i].geo;
+      const gj = stages[j].geo;
+      if (companies[i] && companies[i] === companies[j] && gi && gj && distanceBetween(gi, gj) <= sameCompanyMaxKm) {
+        union(i, j);
+      }
+    }
+  }
+
+  const groups = new Map<number, StageGeoInfo[]>();
+  stages.forEach((st, i) => {
+    const root = find(i);
+    groups.set(root, [...(groups.get(root) ?? []), st]);
+  });
+  return [...groups.values()];
+}
+
+/**
+ * Lieux de stage dont les élèves sont suivis par plusieurs enseignants.
+ * Un lieu, c'est une même entreprise ou une même adresse : des entreprises
+ * voisines ne sont pas « le même lieu », même si l'algorithme les regroupe
+ * pour les tournées. Seuls les stages affectés comptent.
  */
 export function findSharedStagePlaces(
   stages: StageGeoInfo[],
   enseignantParEleve: Map<string, string>,
-  clusterDistanceKm = 1
+  sameCompanyMaxKm = 1
 ): SharedStagePlace[] {
   const affectes = stages.filter(s => s.eleveId && enseignantParEleve.has(s.eleveId));
   const places: SharedStagePlace[] = [];
-  for (const cluster of buildClusters(affectes, clusterDistanceKm)) {
+  for (const group of groupSamePlace(affectes, sameCompanyMaxKm)) {
     const parts = new Map<string, StageGeoInfo[]>();
-    for (const s of cluster.stages) {
+    for (const s of group) {
       const id = enseignantParEleve.get(s.eleveId)!;
       parts.set(id, [...(parts.get(id) ?? []), s]);
     }
     if (parts.size < 2) continue;
     places.push({
-      stages: cluster.stages,
+      stages: group,
       parEnseignant: [...parts]
         .map(([enseignantId, list]) => ({ enseignantId, stages: list }))
         .sort((a, b) => b.stages.length - a.stages.length),

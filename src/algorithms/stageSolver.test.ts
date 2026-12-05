@@ -983,8 +983,12 @@ describe('Lieux - regroupement prioritaire', () => {
 
 describe('findSharedStagePlaces', () => {
   it('liste les lieux dont les élèves ont des enseignants différents', () => {
+    const boulangerie = { nomEntreprise: 'Boulangerie du Pont' };
     const stages = [
-      makeStage('a1', 49.2, 6.2), makeStage('a2', 49.2001, 6.2), makeStage('a3', 49.2, 6.2001),
+      // Même entreprise, adresse écrite de trois façons
+      makeStage('a1', 49.2, 6.2, boulangerie),
+      makeStage('a2', 49.2001, 6.2, { nomEntreprise: 'SARL Boulangerie du pont' }),
+      makeStage('a3', 49.2, 6.2001, boulangerie),
       makeStage('b1', 49.4, 6.2), makeStage('b2', 49.4, 6.2),
       makeStage('c1', 49.6, 6.2),
       { stageId: 'd1', eleveId: 'eleve-d1', address: '5 rue Haute, Metz', geoStatus: 'error' as const },
@@ -1001,6 +1005,28 @@ describe('findSharedStagePlaces', () => {
     const a = places.find(p => p.stages.some(s => s.stageId === 'a1'))!;
     expect(a.parEnseignant.map(p => [p.enseignantId, p.stages.length])).toEqual([['eX', 2], ['eY', 1]]);
     expect(places.some(p => p.stages.some(s => s.stageId === 'd1'))).toBe(true);
+  });
+
+  it('ne réunit pas des entreprises voisines (zone commerciale)', () => {
+    // Trois magasins à quelques centaines de mètres, chacun avec son enseignant
+    const stages = [
+      makeStage('m1', 49.15, 6.15, { nomEntreprise: 'Supermarché Frais', address: '68 avenue de Thionville 57140 Woippy' }),
+      makeStage('m2', 49.152, 6.151, { nomEntreprise: 'Magasin de meubles', address: 'rue du Bois 57140 Woippy' }),
+      makeStage('m3', 49.151, 6.153, { nomEntreprise: 'Primeur', address: '70 route de Woippy 57050 Metz' }),
+      makeStage('m4', 49.15, 6.15, { nomEntreprise: 'Supermarché Frais', address: '68 av. de Thionville, 57140 Woippy' }),
+    ];
+    const ens = new Map([['eleve-m1', 'eX'], ['eleve-m2', 'eY'], ['eleve-m3', 'eZ'], ['eleve-m4', 'eY']]);
+    const places = findSharedStagePlaces(stages, ens);
+    expect(places).toHaveLength(1);
+    expect(places[0].stages.map(s => s.stageId).sort()).toEqual(['m1', 'm4']);
+  });
+
+  it('ne réunit pas deux entreprises du même nom éloignées', () => {
+    const stages = [
+      makeStage('p1', 49.1, 6.1, { nomEntreprise: 'Pharmacie' }),
+      makeStage('p2', 49.3, 6.3, { nomEntreprise: 'Pharmacie' }),
+    ];
+    expect(findSharedStagePlaces(stages, new Map([['eleve-p1', 'eX'], ['eleve-p2', 'eY']]))).toHaveLength(0);
   });
 
   it('ignore les élèves non affectés', () => {
