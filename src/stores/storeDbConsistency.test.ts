@@ -333,6 +333,42 @@ describe('stages', () => {
     expect(stages().stages.find(s => s.id === a.id)?.adresse).toBe('10 place Inventée');
     expect(stages().stages[0].id).toBe(b.id);
   });
+
+  it('une nouvelle adresse efface l’ancienne position (import en masse, upsert, modification)', async () => {
+    const localise = {
+      lat: 49.1, lon: 6.2, geoStatus: 'ok' as const, geoStatusExtended: 'OK_FULL' as const,
+      geoPrecision: 'FULL' as const, geoQueryUsed: '1 place Inventée',
+    };
+    const a = await stages().addStage({ eleveId: 'e1', adresse: '1 place Inventée', ...localise });
+    const b = await stages().addStage({ eleveId: 'e2', adresse: '2 place Inventée', ...localise, geoQueryUsed: '2 place Inventée' });
+    const c = await stages().addStage({ eleveId: 'e3', adresse: '3 place Inventée', ...localise, geoQueryUsed: '3 place Inventée' });
+
+    await stages().bulkUpsertStagesForEleves([
+      { eleveId: 'e1', adresse: '10 rue Fictive' },
+      { eleveId: 'e2', adresse: '  2 PLACE  Inventée ', tuteur: 'M. Fictif' },
+    ]);
+    await stages().upsertStageForEleve('e3', { adresse: '30 rue Fictive' });
+    await expectInSync(stages().stages, db.stages);
+
+    const lu = async (id: string) => db.stages.get(id);
+    for (const id of [a.id, c.id]) {
+      const s = await lu(id);
+      expect(s?.geoStatus).toBe('pending');
+      expect(s?.lat).toBeUndefined();
+      expect(s?.lon).toBeUndefined();
+      expect(s?.geoQueryUsed).toBeUndefined();
+    }
+    // même adresse (casse, espaces) : la position est gardée
+    expect(await lu(b.id)).toMatchObject({ geoStatus: 'ok', lat: 49.1, tuteur: 'M. Fictif' });
+
+    // modification avec la nouvelle position fournie : elle est gardée
+    await stages().updateStage(b.id, { adresse: '20 rue Fictive', lat: 49.3, lon: 6.1, geoStatus: 'ok' });
+    expect(await lu(b.id)).toMatchObject({ geoStatus: 'ok', lat: 49.3 });
+    // modification de l'adresse seule : à relocaliser
+    await stages().updateStage(b.id, { adresse: '21 rue Fictive' });
+    expect(await lu(b.id)).toMatchObject({ geoStatus: 'pending' });
+    expect((await lu(b.id))?.lat).toBeUndefined();
+  });
 });
 
 describe('champs personnalisés', () => {
