@@ -955,13 +955,84 @@ function keepsMinimum(ctx: SolverContext, state: SolverState, ensId: string, del
   return loadOf(state, ensId) + delta >= min;
 }
 
+type UnitMove = { unit: StageGeoInfo[]; from: string; to: string };
+
+/** Nombre maximal de parts déplacées en chaîne pour combler un minimum. */
+const MAX_CHAIN_MOVES = 4;
+
+/**
+ * Chaîne d'échanges la moins coûteuse qui fait gagner une part entière à T
+ * sans faire passer personne d'autre sous son minimum : T prend une part à
+ * A ; si A tombe sous son minimum, A reprend une part à B ; si B y tombe,
+ * B reprend une part à C… jusqu'à MAX_CHAIN_MOVES parts, chaque enseignant
+ * une seule fois. Recherche en largeur, la meilleure chaîne partielle par
+ * enseignant à chaque profondeur.
+ */
+function findMinimumChain(
+  ctx: SolverContext,
+  state: SolverState,
+  ensT: EnseignantGeoInfo,
+  stageById: Map<string, StageGeoInfo>
+): UnitMove[] | null {
+  const minOf = (id: string) => ctx.minLoads.get(id) ?? 0;
+  const units = currentUnits(ctx, state);
+  type Partial = {
+    ens: EnseignantGeoInfo;
+    /** Charge de l'enseignant une fois sa part cédée (T : sa charge actuelle). */
+    load: number;
+    moves: UnitMove[];
+    cost: number;
+    visited: Set<string>;
+  };
+  let frontier: Partial[] = [{
+    ens: ensT,
+    load: loadOf(state, ensT.enseignantId),
+    moves: [],
+    cost: 0,
+    visited: new Set([ensT.enseignantId]),
+  }];
+  let best: { moves: UnitMove[]; cost: number } | null = null;
+
+  for (let depth = 0; depth < MAX_CHAIN_MOVES && frontier.length > 0; depth++) {
+    const next = new Map<string, Partial>();
+    for (const p of frontier) {
+      const idX = p.ens.enseignantId;
+      for (const unit of units) {
+        const idY = state.affectations.get(unit[0].stageId);
+        if (!idY || p.visited.has(idY)) continue;
+        // Un maillon intermédiaire doit retrouver son minimum avec cette part
+        if (p.moves.length > 0 && p.load + unit.length < minOf(idX)) continue;
+        const ensY = ctx.ensById.get(idY);
+        if (!ensY) continue;
+        const toX = scoreUnit(ctx, state, p.ens, unit, p.load, stageById);
+        if (toX === null) continue;
+        const loadY = loadOf(state, idY) - unit.length;
+        const atY = scoreUnit(ctx, state, ensY, unit, loadY, stageById) ?? 0;
+        const cost = p.cost + toX - atY;
+        const moves = [...p.moves, { unit, from: idY, to: idX }];
+        if (loadY >= minOf(idY)) {
+          if (!best || cost < best.cost) best = { moves, cost };
+          continue;
+        }
+        const prev = next.get(idY);
+        if (!prev || cost < prev.cost) {
+          next.set(idY, { ens: ensY, load: loadY, moves, cost, visited: new Set([...p.visited, idY]) });
+        }
+      }
+    }
+    frontier = [...next.values()];
+  }
+  return best?.moves ?? null;
+}
+
 /**
  * Rééquilibrage : tant qu'un enseignant T est sous son minimum, il reprend
  * EN ENTIER la part d'un lieu tenue par un autre enseignant A, celle dont le
  * transfert coûte le moins (score chez T − score chez A).
  *
  * Si A passerait lui-même sous son minimum, il se complète en reprenant à
- * son tour une part entière chez un troisième enseignant D (chaîne).
+ * son tour une part entière ailleurs, et ainsi de suite (voir
+ * `findMinimumChain`).
  *
  * Seules des parts entières changent de main : le nombre d'enseignants sur
  * un lieu n'augmente jamais pour atteindre un minimum. « Un lieu = un
@@ -988,53 +1059,13 @@ function enforceMinimumLoads(
 
     const ensT = deficient[0];
     const idT = ensT.enseignantId;
-    type Move = { unit: StageGeoInfo[]; from: string; to: string };
-    let best: { moves: Move[]; cost: number } | null = null;
-
-    const units = currentUnits(ctx, state);
-    for (const unit of units) {
-      const idA = state.affectations.get(unit[0].stageId)!;
-      if (idA === idT) continue;
-      const ensA = ctx.ensById.get(idA);
-      if (!ensA) continue;
-
-      const toT = scoreUnit(ctx, state, ensT, unit, loadOf(state, idT), stageById);
-      if (toT === null) continue;
-      const atA = scoreUnit(ctx, state, ensA, unit, loadOf(state, idA) - unit.length, stageById) ?? 0;
-      const cost = toT - atA;
-
-      if (keepsMinimum(ctx, state, idA, -unit.length)) {
-        if (!best || cost < best.cost) best = { moves: [{ unit, from: idA, to: idT }], cost };
-        continue;
-      }
-
-      // Chaîne : A cède sa part puis se complète chez un troisième enseignant
-      if (best && cost >= best.cost) continue;
-      unassignStages(state, unit, idA);
-      for (const v of units) {
-        if (v === unit) continue;
-        const idD = state.affectations.get(v[0].stageId);
-        if (!idD || idD === idA || idD === idT) continue;
-        if (loadOf(state, idA) + v.length < minOf(idA)) continue;
-        if (!keepsMinimum(ctx, state, idD, -v.length)) continue;
-        const ensD = ctx.ensById.get(idD);
-        if (!ensD) continue;
-        const toA = scoreUnit(ctx, state, ensA, v, loadOf(state, idA), stageById);
-        if (toA === null) continue;
-        const atD = scoreUnit(ctx, state, ensD, v, loadOf(state, idD) - v.length, stageById) ?? 0;
-        const chainCost = cost + toA - atD;
-        if (!best || chainCost < best.cost) {
-          best = { moves: [{ unit, from: idA, to: idT }, { unit: v, from: idD, to: idA }], cost: chainCost };
-        }
-      }
-      assignStages(state, unit, idA);
-    }
+    const best = findMinimumChain(ctx, state, ensT, stageById);
 
     if (!best) {
       stuck.add(idT);
       continue;
     }
-    for (const m of best.moves) {
+    for (const m of best) {
       unassignStages(state, m.unit, m.from);
       assignStages(state, m.unit, m.to);
     }

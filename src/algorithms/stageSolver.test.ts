@@ -407,6 +407,36 @@ describe('Stage Solver - Équilibrage par heures', () => {
     expect(count('eA')).toBe(8);
     expect(count('eB')).toBe(4);
   });
+
+  it('atteint un minimum par une chaîne de plusieurs échanges', () => {
+    // T ne peut prendre que s1, s2 (tenus par A) ; A peut reprendre s3, s4
+    // (tenus par B) ; B peut reprendre s5, s6 (tenus par C).
+    // Minimums : T 2, A 2, B 1, C 1 → il faut une chaîne de 3 échanges.
+    const stages = Array.from({ length: 6 }, (_, i) => makeStage(`s${i + 1}`, 48.86 + i * 0.05, 2.30));
+    const enseignants = [
+      makeEnseignant('eT', 48.86, 2.30, { heures3e: 2, capacityMax: 10 }),
+      makeEnseignant('eA', 48.86, 2.30, { heures3e: 2, capacityMax: 10 }),
+      makeEnseignant('eB', 48.86, 2.30, { heures3e: 1, capacityMax: 10 }),
+      makeEnseignant('eC', 48.86, 2.30, { heures3e: 1, capacityMax: 10 }),
+    ];
+    const pairs = [
+      makePair('s1', 'eA', 1, 2), makePair('s2', 'eA', 1, 2),
+      makePair('s1', 'eT', 15, 30), makePair('s2', 'eT', 15, 30),
+      makePair('s3', 'eB', 1, 2), makePair('s4', 'eB', 1, 2),
+      makePair('s3', 'eA', 15, 30), makePair('s4', 'eA', 15, 30),
+      makePair('s5', 'eC', 1, 2), makePair('s6', 'eC', 1, 2),
+      makePair('s5', 'eB', 15, 30), makePair('s6', 'eB', 15, 30),
+    ];
+
+    const result = solveStageMatching(stages, enseignants, pairs, {
+      equilibrageWeightByHours: true,
+      chargeMinRatio: 1,
+      useLocalSearch: true,
+    });
+
+    const count = (id: string) => result.affectations.filter(a => a.enseignantId === id).length;
+    expect([count('eT'), count('eA'), count('eB'), count('eC')]).toEqual([2, 2, 1, 1]);
+  });
 });
 
 // ============================================================
