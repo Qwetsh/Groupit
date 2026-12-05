@@ -420,36 +420,6 @@ const PageFooter: React.FC<PageFooterProps> = ({ scenarioName }) => (
 );
 
 /**
- * Box statistiques enseignant
- */
-interface EnseignantStatsBoxProps {
-  enseignant: StageExportEnseignantData;
-}
-
-const EnseignantStatsBox: React.FC<EnseignantStatsBoxProps> = ({ enseignant }) => (
-  <View style={styles.statsBox}>
-    <View style={styles.statsRow}>
-      <Text style={styles.statsLabel}>Élèves suivis</Text>
-      <Text style={styles.statsValue}>{enseignant.nbEleves}</Text>
-    </View>
-    <View style={styles.statsRow}>
-      <Text style={styles.statsLabel}>Distance totale</Text>
-      <Text style={styles.statsValue}>{enseignant.distanceTotaleKm} km</Text>
-    </View>
-    <View style={styles.statsRow}>
-      <Text style={styles.statsLabel}>Distance moyenne</Text>
-      <Text style={styles.statsValue}>{enseignant.distanceMoyenneKm} km</Text>
-    </View>
-    {enseignant.nbDistancesApprox > 0 && (
-      <View style={styles.statsRow}>
-        <Text style={styles.statsLabel}>Distances approximatives</Text>
-        <Text style={styles.statsValue}>{enseignant.nbDistancesApprox}</Text>
-      </View>
-    )}
-  </View>
-);
-
-/**
  * Introduction lettre personnalisée
  */
 interface LetterIntroProps {
@@ -465,9 +435,6 @@ const LetterIntro: React.FC<LetterIntroProps> = ({ enseignant }) => (
       {'\n'}Vous êtes désigné(e) tuteur/tutrice pour le suivi de stage de {enseignant.nbEleves} élève(s) 
       durant cette période. Ci-dessous, vous trouverez la liste des élèves dont vous avez la charge, 
       ainsi que les informations relatives à leur stage.
-    </Text>
-    <Text style={styles.letterText}>
-      {'\n'}La distance totale de vos déplacements est estimée à {enseignant.distanceTotaleKm} km.
     </Text>
   </View>
 );
@@ -722,8 +689,6 @@ const EnseignantPage: React.FC<EnseignantPageProps> = ({
     {/* Carte des stages */}
     {options.includeMap && <StageMap enseignant={enseignant} />}
     
-    {/* Stats */}
-    <EnseignantStatsBox enseignant={enseignant} />
     
     {/* Table des élèves */}
     <EleveTable 
@@ -1008,7 +973,6 @@ export const StageExportDocument: React.FC<StageExportDocumentProps> = ({
 export {
   PageHeader,
   PageFooter,
-  EnseignantStatsBox,
   LetterIntro,
   EleveTable,
   DistanceWarning,
