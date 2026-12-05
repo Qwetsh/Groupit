@@ -49,6 +49,35 @@ function generateId(): string {
   return `stage_${crypto.randomUUID()}`;
 }
 
+function sameAddress(a: string | undefined, b: string | undefined): boolean {
+  const clean = (s: string | undefined) => (s ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
+  return clean(a) === clean(b);
+}
+
+/**
+ * Mise à jour d'un stage existant : si l'adresse change sans nouvelle
+ * position fournie, l'ancienne position est effacée et le stage repasse
+ * « à localiser ». Sinon il garderait la position de son ancienne adresse
+ * (marquée « ok », elle ne serait jamais recalculée).
+ */
+export function withGeoResetIfAddressChanged(
+  existing: Pick<Stage, 'adresse'>,
+  updates: Partial<Stage>
+): Partial<Stage> {
+  if (updates.adresse === undefined || sameAddress(existing.adresse, updates.adresse)) return updates;
+  if (updates.lat !== undefined || updates.lon !== undefined) return updates;
+  return {
+    lat: undefined,
+    lon: undefined,
+    geoStatusExtended: undefined,
+    geoPrecision: undefined,
+    geoQueryUsed: undefined,
+    geoErrorMessage: undefined,
+    ...updates,
+    geoStatus: updates.adresse.trim() ? 'pending' : undefined,
+  };
+}
+
 /** Relit en base les stages `ids` ; ceux qui n'existent plus sont omis. */
 async function readStages(ids: readonly string[]): Promise<Stage[]> {
   const rows = await db.stages.bulkGet([...ids]);
@@ -123,7 +152,9 @@ export const useStageStore = create<StageState>((set) => {
   updateStage: async (id, updates) => {
     try {
       const now = new Date();
-      await db.stages.update(id, { ...updates, updatedAt: now });
+      const existing = await db.stages.get(id);
+      const changes = existing ? withGeoResetIfAddressChanged(existing, updates) : updates;
+      await db.stages.update(id, { ...changes, updatedAt: now });
       await syncFromDb([id]);
     } catch (error) {
       set({ error: extractErrorMessage(error) });
@@ -177,7 +208,7 @@ export const useStageStore = create<StageState>((set) => {
       .first();
     if (existingStage) {
       // Mise à jour
-      const updates = { ...data, updatedAt: now };
+      const updates = { ...withGeoResetIfAddressChanged(existingStage, data), updatedAt: now };
       await db.stages.update(existingStage.id, updates);
       const [fresh] = await syncFromDb([existingStage.id]);
       return fresh ?? { ...existingStage, ...updates };
@@ -212,7 +243,7 @@ export const useStageStore = create<StageState>((set) => {
     for (const data of stagesData) {
       const existing = existingByEleveId.get(data.eleveId);
       if (existing) {
-        toUpdate.push({ ...existing, ...data, updatedAt: now });
+        toUpdate.push({ ...existing, ...withGeoResetIfAddressChanged(existing, data), updatedAt: now });
         updated++;
       } else {
         toCreate.push({
