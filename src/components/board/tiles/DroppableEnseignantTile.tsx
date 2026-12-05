@@ -45,6 +45,7 @@ export const DroppableEnseignantTile: React.FC<DroppableEnseignantTileProps> = (
   distancesByEleve,
   hasEleveInClass,
   heures3e,
+  partHeures,
   showGenderColor,
   draggedEleveClasse,
   showClasse,
@@ -123,7 +124,20 @@ export const DroppableEnseignantTile: React.FC<DroppableEnseignantTileProps> = (
             </span>
           )}
           {/* Badge de charge avec nombre d'élèves : affiché en mode stage */}
-          {isStageScenario && (
+          {isStageScenario && partHeures && (
+            <div className="charge-indicator">
+              <span
+                className={`charge-badge ${getChargeColorClass(affectations.length, partHeures.max)}`}
+                title={`${affectations.length} élève(s) ; part selon les heures libérées : ${Math.round(partHeures.part * 10) / 10} (${Math.round(partHeures.heures * 10) / 10} h de 3e libérées la semaine du stage), ${partHeures.max} au plus`}
+              >
+                {affectations.length}
+              </span>
+              <span className="charge-ratio-text">
+                {affectations.length}/{partHeures.max}
+              </span>
+            </div>
+          )}
+          {isStageScenario && !partHeures && (
             <>
               <div className="charge-indicator">
                 <span
