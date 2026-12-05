@@ -93,6 +93,13 @@ export interface ScenarioParametres {
     capaciteTuteurDefaut: number;
     /** Si true, utilise la capacité calculée pour chaque enseignant (basée sur heures × classes 3e) */
     utiliserCapaciteCalculee?: boolean;
+    /** Lundi de la semaine de stage (AAAA-MM-JJ) : choisit la semaine A ou B de l'emploi du temps. */
+    semaineStage?: string;
+    /**
+     * Nombre d'élèves de chaque enseignant proportionnel aux heures de 3e
+     * qu'il n'a pas pendant la semaine de stage (emploi du temps importé).
+     */
+    repartitionSelonHeures?: boolean;
   };
 
   // Spécifique custom (mode personnalisé)

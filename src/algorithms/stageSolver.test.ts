@@ -381,6 +381,32 @@ describe('Stage Solver - Équilibrage par heures', () => {
     // Distribution raisonnablement équitable (écart max 2 sans pondération)
     expect(Math.abs(countA - countB)).toBeLessThanOrEqual(2);
   });
+
+  it("selon les heures libérées : proportionnel, et rien pour qui n'en libère aucune", () => {
+    // 12 stages, A libère 6 h, B 3 h, C 0 h ; capacités = ceil(12 × h / 9)
+    const stages = Array.from({ length: 12 }, (_, i) => makeStage(`s${i}`, 48.86 + i * 0.05, 2.30));
+    const enseignants = [
+      makeEnseignant('eA', 48.86, 2.30, { heures3e: 6, capacityMax: 8 }),
+      makeEnseignant('eB', 48.87, 2.30, { heures3e: 3, capacityMax: 4 }),
+      makeEnseignant('eC', 48.88, 2.30, { heures3e: 0, capacityMax: 0 }),
+    ];
+    const pairs = stages.flatMap(s => [
+      makePair(s.stageId, 'eA', 5, 10),
+      makePair(s.stageId, 'eB', 5, 10),
+      makePair(s.stageId, 'eC', 1, 2), // le plus proche, mais aucune heure libérée
+    ]);
+
+    const result = solveStageMatching(stages, enseignants, pairs, {
+      equilibrageWeightByHours: true,
+      chargeMinRatio: 1,
+      useLocalSearch: true,
+    });
+
+    const count = (id: string) => result.affectations.filter(a => a.enseignantId === id).length;
+    expect(count('eC')).toBe(0);
+    expect(count('eA')).toBe(8);
+    expect(count('eB')).toBe(4);
+  });
 });
 
 // ============================================================

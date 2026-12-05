@@ -29,6 +29,13 @@ export interface EnseignantEdt {
   classes: string[];
   /** Date du relevé (AAAA-MM-JJ). */
   releveLe?: string;
+  /**
+   * Heures de cours avec des 3e (classes ou groupes), emploi du temps
+   * normal : ce que libère une semaine où les 3e sont en stage.
+   */
+  heures3e?: { A: number; B: number };
+  /** Lundi de la semaine A du relevé (AAAA-MM-JJ) : sert à savoir si une date tombe en semaine A ou B. */
+  semaineADu?: string;
 }
 
 export interface Enseignant {

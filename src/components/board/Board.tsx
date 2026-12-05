@@ -27,6 +27,7 @@ import { useStageStore } from '../../stores/stageStore';
 import { calculateDistance, recalcTimeSlotsForJurys } from '../../algorithms';
 import type { Eleve, Enseignant, Affectation, Jury, MatchingResultDNB, Stage } from '../../domain/models';
 import { calculateCapacitesStage, getHeuresMatiere, premiereMatiereCouverte } from '../../domain/models';
+import { heuresLibereesSemaineStage } from '../../domain/heuresLiberees';
 import { filterEleves, filterEnseignants } from '../../utils/filteringUtils';
 import { Info, UserX, Users, MapPin, MapPinOff, Palette, Eye, Tag, AlertTriangle, CheckCircle, X } from 'lucide-react';
 import { useUIStore } from '../../stores/uiStore';
@@ -319,9 +320,19 @@ export const Board: React.FC = () => {
 
   // Heures de 3e par enseignant (pour indicateur de charge)
   // Utilise heures3eReelles si renseigné, sinon calcul automatique
+  const suiviStage = activeScenario?.parametres?.suiviStage;
   const heures3eParEnseignant = useMemo(() => {
     const map = new Map<string, number>();
     if (!isStageScenario) return map;
+
+    // Répartition selon les heures libérées : celles de la semaine du stage
+    if (suiviStage?.repartitionSelonHeures) {
+      for (const ens of enseignants) {
+        const h = ens.id ? heuresLibereesSemaineStage(ens.edt, suiviStage.semaineStage) : undefined;
+        if (ens.id && h !== undefined && h > 0) map.set(ens.id, h);
+      }
+      return map;
+    }
 
     for (const ens of enseignants) {
       if (!ens.id) continue;
@@ -337,7 +348,7 @@ export const Board: React.FC = () => {
       }
     }
     return map;
-  }, [isStageScenario, enseignants]);
+  }, [isStageScenario, enseignants, suiviStage]);
 
   // Toolbar props
   const scenarioInfo = isStageScenario
