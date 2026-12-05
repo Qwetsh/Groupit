@@ -27,7 +27,7 @@ import { useStageStore } from '../../stores/stageStore';
 import { calculateDistance, recalcTimeSlotsForJurys } from '../../algorithms';
 import type { Eleve, Enseignant, Affectation, Jury, MatchingResultDNB, Stage } from '../../domain/models';
 import { calculateCapacitesStage, getHeuresMatiere, premiereMatiereCouverte } from '../../domain/models';
-import { heuresLibereesSemaineStage } from '../../domain/heuresLiberees';
+import { capacitesSelonHeures, heuresLibereesSemaineStage } from '../../domain/heuresLiberees';
 import { filterEleves, filterEnseignants } from '../../utils/filteringUtils';
 import { Info, UserX, Users, MapPin, MapPinOff, Palette, Eye, Tag, AlertTriangle, CheckCircle, X } from 'lucide-react';
 import { useUIStore } from '../../stores/uiStore';
@@ -222,6 +222,23 @@ export const Board: React.FC = () => {
     return filterEnseignants(enseignants, activeScenario?.parametres?.filtresEnseignants);
   }, [enseignants, activeScenario]);
 
+  // Répartition selon les heures libérées : capacités comme au calcul
+  // (part des heures de 3e libérées la semaine du stage, 0 sans heure).
+  const suiviStage = activeScenario?.parametres?.suiviStage;
+  const capacitesHeures = useMemo(() => {
+    if (!isStageScenario || !suiviStage?.repartitionSelonHeures) return null;
+    const heures = new Map<string, number>();
+    for (const e of scenarioEnseignants) {
+      if (e.id) heures.set(e.id, heuresLibereesSemaineStage(e.edt, suiviStage.semaineStage) ?? 0);
+    }
+    const nbStages = affectations.filter(a => a.scenarioId === activeScenario?.id && !a.juryId).length;
+    const caps = capacitesSelonHeures(nbStages, heures);
+    for (const e of scenarioEnseignants) {
+      if (e.id && e.capaciteStage !== undefined) caps.set(e.id, Math.min(caps.get(e.id) ?? 0, e.capaciteStage));
+    }
+    return caps;
+  }, [isStageScenario, suiviStage, scenarioEnseignants, affectations, activeScenario]);
+
   // Displayed enseignants (includes those with existing affectations)
   const displayedEnseignants = useMemo(() => {
     if (!isStageScenario) return scenarioEnseignants;
@@ -233,7 +250,10 @@ export const Board: React.FC = () => {
     );
 
     const combined = new Map<string, Enseignant>();
-    scenarioEnseignants.forEach(e => combined.set(e.id!, e));
+    scenarioEnseignants
+      // Sans heure libérée la semaine du stage, pas de tuteur (sauf élèves déjà là)
+      .filter(e => !capacitesHeures || (capacitesHeures.get(e.id!) ?? 0) > 0)
+      .forEach(e => combined.set(e.id!, e));
     enseignants.forEach(e => {
       if (enseignantIdsWithAffectations.has(e.id!)) {
         combined.set(e.id!, e);
@@ -241,7 +261,7 @@ export const Board: React.FC = () => {
     });
 
     return Array.from(combined.values());
-  }, [isStageScenario, scenarioEnseignants, enseignants, affectations, activeScenario]);
+  }, [isStageScenario, scenarioEnseignants, enseignants, affectations, activeScenario, capacitesHeures]);
 
   // Affectations by enseignant
   const affectationsByEnseignant = useMemo(() => {
@@ -320,14 +340,13 @@ export const Board: React.FC = () => {
 
   // Heures de 3e par enseignant (pour indicateur de charge)
   // Utilise heures3eReelles si renseigné, sinon calcul automatique
-  const suiviStage = activeScenario?.parametres?.suiviStage;
   const heures3eParEnseignant = useMemo(() => {
     const map = new Map<string, number>();
     if (!isStageScenario) return map;
 
     // Répartition selon les heures libérées : celles de la semaine du stage
     if (suiviStage?.repartitionSelonHeures) {
-      for (const ens of enseignants) {
+      for (const ens of scenarioEnseignants) {
         const h = ens.id ? heuresLibereesSemaineStage(ens.edt, suiviStage.semaineStage) : undefined;
         if (ens.id && h !== undefined && h > 0) map.set(ens.id, h);
       }
@@ -348,7 +367,7 @@ export const Board: React.FC = () => {
       }
     }
     return map;
-  }, [isStageScenario, enseignants, suiviStage]);
+  }, [isStageScenario, enseignants, scenarioEnseignants, suiviStage]);
 
   // Toolbar props
   const scenarioInfo = isStageScenario
@@ -1020,9 +1039,11 @@ export const Board: React.FC = () => {
               ) : (
                 displayedEnseignants.map(enseignant => {
                   // Capacité par enseignant: calculée ou fixe selon l'option du scénario (suivi stage)
-                  const enseignantCapacity = isStageScenario && utiliserCapaciteCalculee
-                    ? (capacitesStageCalculees.get(enseignant.id!) ?? capacity)
-                    : capacity;
+                  const enseignantCapacity = capacitesHeures
+                    ? (capacitesHeures.get(enseignant.id!) ?? 0)
+                    : isStageScenario && utiliserCapaciteCalculee
+                      ? (capacitesStageCalculees.get(enseignant.id!) ?? capacity)
+                      : capacity;
                   return (
                     <DroppableEnseignantTile
                       key={enseignant.id}
