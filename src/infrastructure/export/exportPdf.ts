@@ -11,6 +11,7 @@ import { downloadBlob } from '../utils/download';
 import { generateAllJuryQRCodes } from './qrcode';
 import { uploadSessionToSupabase } from './supabaseUpload';
 import type { OnlineSessionResult } from './supabaseUpload';
+import { withSession } from './pdfSession';
 
 /**
  * Génère un Blob PDF à partir des données d'export
@@ -52,11 +53,13 @@ export function downloadPdf(blob: Blob, filename: string): void {
  * Si un code de session est fourni, la session est aussi mise en ligne pour
  * la notation ; le résultat de cette mise en ligne est renvoyé pour être
  * montré à l'utilisateur. Un échec de mise en ligne n'empêche pas le PDF.
+ * `session` (facultatif) est jointe au PDF pour pouvoir le réimporter.
  */
 export async function downloadExportPdf(
   data: ExportResultData,
   filename: string = 'export_jurys.pdf',
-  options: Partial<PdfExportOptions> = {}
+  options: Partial<PdfExportOptions> = {},
+  session?: unknown
 ): Promise<OnlineSessionResult | undefined> {
   try {
     // Mise en ligne en parallèle de la génération du PDF
@@ -70,7 +73,7 @@ export async function downloadExportPdf(
         }));
     }
 
-    const blob = await exportPdfJuries(data, options);
+    const blob = await withSession(await exportPdfJuries(data, options), session);
     downloadPdf(blob, filename);
 
     return uploadPromise ? await uploadPromise : undefined;

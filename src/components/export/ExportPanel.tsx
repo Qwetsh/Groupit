@@ -37,6 +37,7 @@ import { mapToStageExportData } from '../../infrastructure/export/stageDataMappe
 import { exportAndDownloadStageCsv } from '../../infrastructure/export/exportStageCsv';
 // PDF et Excel : modules lourds, chargés à la demande
 import { loadExcelExport, loadPdfExport, loadStagePdfExport } from '../../lazyModules';
+import { exportAffectationSession } from '../../services/affectationSessionService';
 import { checkSessionHasScores, getDirectionCode } from '../../infrastructure/export/supabaseUpload';
 import type { OnlineSessionResult } from '../../infrastructure/export/supabaseUpload';
 import {
@@ -315,6 +316,11 @@ export const ExportButtons: React.FC<ExportButtonsProps> = ({ scenario, filtered
     setPdfStatus('loading');
     setErrorMessage(null);
     try {
+      // Session jointe au PDF : le réimporter dans Groupit recrée les groupes,
+      // sur n'importe quel poste. Sans les domiciles des enseignants.
+      const session = exportAffectationSession(
+        scenario, affectations, eleves, enseignants, stages, jurys, { sansDomiciles: true }
+      );
       if (stageMode) {
         const { exportStagePdf } = await loadStagePdfExport();
         await exportStagePdf(exportData as StageExportResultData, {
@@ -323,6 +329,7 @@ export const ExportButtons: React.FC<ExportButtonsProps> = ({ scenario, filtered
           showLogoEducationNationale: pdfOptions.showLogoEducationNationale,
           collegeName: pdfOptions.headerSchoolName,
           headerYear: pdfOptions.headerYear,
+          session,
         });
       } else {
         const pdfData = exportData as ExportResultData;
@@ -338,7 +345,7 @@ export const ExportButtons: React.FC<ExportButtonsProps> = ({ scenario, filtered
           includeSectionEmargement: sectionEmargement,
           includeSectionFeuillesPorte: sectionFeuillesPorte,
           includeSectionRecapJurys: sectionRecapJurys,
-        });
+        }, session);
         if (online && sessionCode) {
           setCopiedCode(null);
           setOnlineResult({ ...online, sessionCode });
@@ -351,7 +358,7 @@ export const ExportButtons: React.FC<ExportButtonsProps> = ({ scenario, filtered
       setPdfStatus('error');
       setErrorMessage('Erreur PDF');
     }
-  }, [exportData, baseFilename, pdfOptions, scenario.nom, hasData, stageMode, stagePdfOptions, dateOral, typeOral, sessionCode, sectionConvocEleve, sectionConvocProf, sectionEmargement, sectionFeuillesPorte, sectionRecapJurys]);
+  }, [exportData, baseFilename, pdfOptions, scenario, hasData, stageMode, stagePdfOptions, dateOral, typeOral, sessionCode, sectionConvocEleve, sectionConvocProf, sectionEmargement, sectionFeuillesPorte, sectionRecapJurys, affectations, eleves, enseignants, stages, jurys]);
 
   const handlePdfClick = useCallback(() => {
     if (!hasData) return;

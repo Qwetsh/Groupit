@@ -34,14 +34,14 @@ export function ImportSessionModal({ isOpen, onClose, onImport }: ImportSessionM
       setParsedData(data);
       setStep('preview');
     } catch (err) {
-      setParseError(String(err));
+      setParseError(err instanceof Error ? err.message : String(err));
     }
   }, []);
 
   const handleDrop = useCallback((e: React.DragEvent) => {
     e.preventDefault();
     const droppedFile = e.dataTransfer.files[0];
-    if (droppedFile && droppedFile.name.endsWith('.json')) {
+    if (droppedFile && /\.(json|pdf)$/i.test(droppedFile.name)) {
       handleFileSelect(droppedFile);
     }
   }, [handleFileSelect]);
@@ -66,6 +66,7 @@ export function ImportSessionModal({ isOpen, onClose, onImport }: ImportSessionM
       setReport({
         success: false,
         scenarioMatched: false,
+        scenarioCreated: false,
         scenarioName: parsedData.scenario.nom,
         scenarioActivated: false,
         parametresRestored: false,
@@ -74,9 +75,12 @@ export function ImportSessionModal({ isOpen, onClose, onImport }: ImportSessionM
         stagesUpdated: 0,
         enseignantsGeoUpdated: 0,
         elevesMatched: 0,
+        elevesCreated: 0,
         elevesNotFound: [],
         enseignantsMatched: 0,
+        enseignantsCreated: 0,
         enseignantsNotFound: [],
+        jurysCreated: 0,
         warnings: [],
         errors: [String(err)],
       });
@@ -136,12 +140,12 @@ export function ImportSessionModal({ isOpen, onClose, onImport }: ImportSessionM
               >
                 <Upload size={48} className="drop-icon" />
                 <p className="drop-text">
-                  Glissez-déposez un fichier JSON<br />
+                  Glissez-déposez un PDF exporté par Groupit ou un fichier JSON<br />
                   ou cliquez pour sélectionner
                 </p>
                 <input
                   type="file"
-                  accept=".json"
+                  accept=".pdf,.json,application/pdf,application/json"
                   onChange={handleInputChange}
                   className="file-input"
                 />
@@ -155,7 +159,9 @@ export function ImportSessionModal({ isOpen, onClose, onImport }: ImportSessionM
               )}
 
               <p className="help-text">
-                Sélectionnez un fichier d'export de session (.json) précédemment généré.
+                Le PDF exporté par Groupit (stages ou oral) contient toute la session : importez-le
+                pour retravailler les groupes, même sur un autre poste. Les élèves, enseignants et
+                jurys absents ici sont créés avec les informations du fichier.
               </p>
             </div>
           )}
@@ -203,6 +209,7 @@ export function ImportSessionModal({ isOpen, onClose, onImport }: ImportSessionM
                 <div>
                   <strong>Attention :</strong> L'import va remplacer toutes les affectations existantes
                   pour ce scénario. Les stages seront mis à jour avec les données du fichier.
+                  Le scénario, les élèves, les enseignants et les jurys absents de ce poste seront créés.
                 </div>
               </div>
 
@@ -256,6 +263,18 @@ export function ImportSessionModal({ isOpen, onClose, onImport }: ImportSessionM
                   <span className="stat-value">{report.stagesUpdated}</span>
                   <span className="stat-label">stages mis à jour</span>
                 </div>
+
+                {(report.elevesCreated > 0 || report.enseignantsCreated > 0 || report.jurysCreated > 0 || report.scenarioCreated) && (
+                  <div className="stat-item">
+                    <UserCheck size={20} />
+                    <span className="stat-value">{report.elevesCreated + report.enseignantsCreated}</span>
+                    <span className="stat-label">
+                      créé(s) : {report.elevesCreated} élève(s), {report.enseignantsCreated} enseignant(s)
+                      {report.jurysCreated > 0 && `, ${report.jurysCreated} jury(s)`}
+                      {report.scenarioCreated && ', le scénario'}
+                    </span>
+                  </div>
+                )}
 
                 {report.affectationsSkipped > 0 && (
                   <div className="stat-item warning">

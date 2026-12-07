@@ -8,6 +8,7 @@ import type { StageExportResultData, StagePdfExportOptions } from './stageTypes'
 import { DEFAULT_STAGE_PDF_OPTIONS } from './stageTypes';
 import { StageExportDocument } from './stagePdfComponents';
 import { downloadBlob } from '../utils/download';
+import { withSession } from './pdfSession';
 
 // ============================================================
 // GÉNÉRATION DU PDF
@@ -65,9 +66,10 @@ export function downloadPdfBlob(blob: Blob, filename: string): void {
  */
 export async function downloadStagePdf(
   data: StageExportResultData,
-  options: Partial<StagePdfExportOptions> = {}
+  options: Partial<StagePdfExportOptions> = {},
+  session?: unknown
 ): Promise<void> {
-  const blob = await generateStagePdf(data, options);
+  const blob = await withSession(await generateStagePdf(data, options), session);
   const filename = `suivi_stages_${sanitizeFilename(data.scenarioName)}.pdf`;
   downloadPdfBlob(blob, filename);
 }
@@ -162,6 +164,11 @@ export type StageExportMode = 'combined' | 'individual';
 
 export interface ExportStagePdfOptions extends Partial<StagePdfExportOptions> {
   mode?: StageExportMode;
+  /**
+   * Session jointe au PDF combiné, pour le réimporter. Jamais aux PDF
+   * individuels : chacun ne doit porter que les élèves de son enseignant.
+   */
+  session?: unknown;
 }
 
 /**
@@ -171,12 +178,12 @@ export async function exportStagePdf(
   data: StageExportResultData,
   options: ExportStagePdfOptions = {}
 ): Promise<void> {
-  const { mode = 'combined', ...pdfOptions } = options;
+  const { mode = 'combined', session, ...pdfOptions } = options;
 
   if (mode === 'individual') {
     const results = await generatePdfPerEnseignant(data, pdfOptions);
     await downloadAllIndividualPdfs(results);
   } else {
-    await downloadStagePdf(data, pdfOptions);
+    await downloadStagePdf(data, pdfOptions, session);
   }
 }
