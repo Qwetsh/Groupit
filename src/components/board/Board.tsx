@@ -850,11 +850,12 @@ export const Board: React.FC = () => {
       affectations,
       eleves,
       enseignants,
-      stages
+      stages,
+      scenarioJurys
     );
 
     downloadSessionAsJson(exportData);
-  }, [activeScenario, affectations, eleves, enseignants, stages]);
+  }, [activeScenario, affectations, eleves, enseignants, stages, scenarioJurys]);
 
   const handleImportSession = useCallback(async (data: SessionExportData): Promise<ImportReport> => {
     const scenarios = useScenarioStore.getState().scenarios;
@@ -874,6 +875,11 @@ export const Board: React.FC = () => {
       updateScenarioParametres,
       setActiveScenarioId,
       updateEnseignantGeo: (id, geo) => updateEnseignant(id, geo),
+      jurys: useJuryStore.getState().jurys,
+      addScenario: useScenarioStore.getState().addScenario,
+      addEleve: useEleveStore.getState().addEleve,
+      addEnseignant: useEnseignantStore.getState().addEnseignant,
+      addJury: useJuryStore.getState().addJury,
     });
   }, [eleves, enseignants, stages, addAffectation, deleteAffectationsByScenario]);
 

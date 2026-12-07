@@ -114,6 +114,11 @@ export const DashboardPage: React.FC = () => {
       updateScenarioParametres,
       setActiveScenarioId,
       updateEnseignantGeo: (id, geo) => updateEnseignant(id, geo),
+      jurys: useJuryStore.getState().jurys,
+      addScenario: useScenarioStore.getState().addScenario,
+      addEleve: useEleveStore.getState().addEleve,
+      addEnseignant: useEnseignantStore.getState().addEnseignant,
+      addJury: useJuryStore.getState().addJury,
     });
 
     if (report.success && report.affectationsImported > 0) {
